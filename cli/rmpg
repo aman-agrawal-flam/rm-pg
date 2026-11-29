@@ -31,6 +31,7 @@ done
 source "$root/.rmpg.env"
 
 dir=$RMPG_DIR${PWD#"$root"} # same subdirectory on the remote
+# run/bg set pipefail: "cmd | tee log" must report cmd's failure, not tee's success.
 ssh_=(ssh -p "$RMPG_PORT" -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR) # ERROR: no Vast banner, real errors still shown
 dest=$RMPG_USER@$RMPG_HOST
 
@@ -58,14 +59,14 @@ case $sub in
   run)
     [[ $# -gt 0 ]] || { usage >&2; exit 2; }
     flush
-    exec "${ssh_[@]}" "$dest" "cd $(printf %q "$dir") && exec bash -lc $(printf %q "$*")"
+    exec "${ssh_[@]}" "$dest" "cd $(printf %q "$dir") && exec bash -lc $(printf %q "set -o pipefail; $*")"
     ;;
   bg)
     [[ $# -gt 0 ]] || { usage >&2; exit 2; }
     flush
     name=rmpg-$(date +%H%M%S)-$$
     log=/tmp/rmpg/$name.log
-    inner="cd $(printf %q "$dir") && { $*; } 2>&1 | tee $log; echo \"[rmpg exit \${PIPESTATUS[0]}]\" | tee -a $log; exec bash"
+    inner="set -o pipefail; cd $(printf %q "$dir") && { $*; } 2>&1 | tee $log; echo \"[rmpg exit \${PIPESTATUS[0]}]\" | tee -a $log; exec bash"
     "${ssh_[@]}" "$dest" "mkdir -p /tmp/rmpg && { tmux has-session -t $RMPG_SESSION 2>/dev/null || tmux new -d -s $RMPG_SESSION -c $(printf %q "$RMPG_DIR"); } && tmux new-window -d -t $RMPG_SESSION: -n $name $(printf %q "bash -lc $(printf %q "$inner")")"
     echo "started tmux window $name; output: rmpg log $name"
     ;;
