@@ -1,0 +1,53 @@
+{
+  "name": "vast-box",
+  "displayName": "Vast Box",
+  "description": "Code stays local; a Vast/remote VM is only compute. Two-way Mutagen sync + tmux terminal over SSH.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "license": "UNLICENSED",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "workspaceContains:.vastbox.env"
+  ],
+  "contributes": {
+    "commands": [
+      { "command": "vastbox.connect", "title": "Vast Box: Connect" },
+      { "command": "vastbox.terminal", "title": "Vast Box: Open Terminal" },
+      { "command": "vastbox.status", "title": "Vast Box: Show Sync Status" },
+      { "command": "vastbox.disconnect", "title": "Vast Box: Disconnect" }
+    ],
+    "configuration": {
+      "title": "Vast Box",
+      "properties": {
+        "vastbox.remoteRoot": {
+          "type": "string",
+          "default": "/workspace",
+          "description": "Parent dir on the box; the project syncs to <remoteRoot>/<folder name>."
+        },
+        "vastbox.extraIgnores": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Extra Mutagen ignore patterns (gitignore-like). Applied on next Connect."
+        },
+        "vastbox.mutagenPath": {
+          "type": "string",
+          "default": "mutagen",
+          "description": "Path to the mutagen binary."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -watch -p ."
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "1.85.0",
+    "typescript": "^5.4.0"
+  }
+}

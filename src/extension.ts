@@ -1,0 +1,279 @@
+import * as vscode from 'vscode';
+import { execFile } from 'child_process';
+import * as fs from 'fs';
+import * as path from 'path';
+
+const ENV_FILE = '.vastbox.env';
+// Never synced: venvs/binaries differ by OS; .claude keeps Claude state on this machine.
+const DEFAULT_IGNORES = ['.venv', 'venv', 'node_modules', '__pycache__', '.claude', ENV_FILE];
+
+interface Box {
+  user: string;
+  host: string;
+  port: string;
+  forwards: string[];
+  dir: string;
+  session: string;
+}
+
+let out: vscode.OutputChannel;
+let bar: vscode.StatusBarItem;
+let timer: NodeJS.Timeout | undefined;
+
+export function activate(ctx: vscode.ExtensionContext) {
+  out = vscode.window.createOutputChannel('Vast Box');
+  bar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+  bar.command = 'vastbox.status';
+  ctx.subscriptions.push(
+    out,
+    bar,
+    { dispose: stopPolling },
+    command('vastbox.connect', connect),
+    command('vastbox.terminal', async () => openTerminal(requireBox())),
+    command('vastbox.status', showStatus),
+    command('vastbox.disconnect', disconnect),
+  );
+  try {
+    const box = loadBox();
+    if (box) startPolling(box);
+  } catch (e) {
+    fail(e);
+  }
+}
+
+export function deactivate() {
+  stopPolling();
+}
+
+// Every failure gets a popup + the full log; nothing fails silently.
+function command(id: string, fn: () => Promise<unknown>) {
+  return vscode.commands.registerCommand(id, () => fn().catch(fail));
+}
+
+function fail(e: unknown) {
+  const msg = errMsg(e);
+  out.appendLine(`ERROR: ${msg}`);
+  out.show(true);
+  vscode.window.showErrorMessage(`Vast Box: ${msg}`);
+}
+
+const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const cfg = () => vscode.workspace.getConfiguration('vastbox');
+const mutagen = () => cfg().get<string>('mutagenPath', 'mutagen');
+const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+const sshOpts = (b: Box) => ['-p', b.port, '-o', 'StrictHostKeyChecking=accept-new'];
+const dest = (b: Box) => `${b.user}@${b.host}`;
+
+function run(cmd: string, args: string[], quiet = false): Promise<string> {
+  if (!quiet) out.appendLine(`$ ${cmd} ${args.join(' ')}`);
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { maxBuffer: 16 << 20 }, (err, stdout, stderr) => {
+      if (!quiet && stderr.trim()) out.appendLine(stderr.trim());
+      if (!err) return resolve(stdout);
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        const hint = cmd === mutagen() ? ' (build github.com/aman-agrawal-flam/mutagen per README, or set vastbox.mutagenPath)' : '';
+        return reject(new Error(`${cmd} not found on PATH${hint}`));
+      }
+      reject(new Error(stderr.trim() || err.message));
+    });
+  });
+}
+
+function root(): string {
+  const f = vscode.workspace.workspaceFolders;
+  if (!f?.length) throw new Error('open a folder first');
+  return f[0].uri.fsPath;
+}
+
+// Accepts Vast's card text, e.g. "Direct ssh connect: ssh -p 41234 root@1.2.3.4 -L 8080:localhost:8080".
+function parseSsh(input: string): Pick<Box, 'user' | 'host' | 'port' | 'forwards'> {
+  const t = input.trim().split(/\s+/);
+  const args = t.slice(t.lastIndexOf('ssh') + 1);
+  let port = '22';
+  let target = '';
+  const forwards: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-p') port = args[++i];
+    else if (/^-p\d+$/.test(a)) port = a.slice(2);
+    else if (a === '-L') forwards.push(args[++i]);
+    else if (a === '-i') throw new Error('-i is not supported: Mutagen uses plain ssh, so add the key to ssh-agent or ~/.ssh/config');
+    else if (a.startsWith('-')) throw new Error(`unsupported ssh flag: ${a}`);
+    else if (/^[^@]+@[^@]+$/.test(a)) target = a;
+    else throw new Error(`unexpected token in ssh command: ${a}`);
+  }
+  if (!target) throw new Error('no user@host found in ssh command');
+  if (!/^\d+$/.test(port ?? '')) throw new Error(`bad port: ${port}`);
+  if (forwards.some(f => !f)) throw new Error('-L without a value');
+  const [user, host] = target.split('@');
+  return { user, host, port, forwards };
+}
+
+function loadBox(): Box | undefined {
+  const f = vscode.workspace.workspaceFolders?.[0];
+  if (!f) return undefined;
+  const file = path.join(f.uri.fsPath, ENV_FILE);
+  if (!fs.existsSync(file)) return undefined;
+  const v: Record<string, string> = {};
+  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+    const m = line.match(/^(\w+)='(.*)'$/);
+    if (m) v[m[1]] = m[2].replace(/'\\''/g, "'");
+  }
+  for (const k of ['VB_USER', 'VB_HOST', 'VB_PORT', 'VB_DIR', 'VB_SESSION']) {
+    if (!v[k]) throw new Error(`${ENV_FILE} is missing ${k}; run "Vast Box: Connect" again`);
+  }
+  return {
+    user: v.VB_USER,
+    host: v.VB_HOST,
+    port: v.VB_PORT,
+    dir: v.VB_DIR,
+    session: v.VB_SESSION,
+    forwards: v.VB_FORWARDS ? v.VB_FORWARDS.split(' ') : [],
+  };
+}
+
+function requireBox(): Box {
+  const box = loadBox();
+  if (!box) throw new Error('not connected; run "Vast Box: Connect"');
+  return box;
+}
+
+// Shell-sourceable so cli/vb can read the same file.
+function saveBox(dir: string, b: Box) {
+  const lines = [
+    ['VB_USER', b.user],
+    ['VB_HOST', b.host],
+    ['VB_PORT', b.port],
+    ['VB_DIR', b.dir],
+    ['VB_SESSION', b.session],
+    ['VB_FORWARDS', b.forwards.join(' ')],
+  ].map(([k, v]) => `${k}=${q(v)}`);
+  fs.writeFileSync(path.join(dir, ENV_FILE), lines.join('\n') + '\n');
+}
+
+// Root .gitignore only; Mutagen's ignore syntax is gitignore-like.
+function gitignore(dir: string): string[] {
+  const f = path.join(dir, '.gitignore');
+  if (!fs.existsSync(f)) return [];
+  return fs
+    .readFileSync(f, 'utf8')
+    .split('\n')
+    .map(l => l.trim())
+    .filter(l => l && !l.startsWith('#'));
+}
+
+async function connect() {
+  const dir = root();
+  const prev = loadBox();
+  const input = await vscode.window.showInputBox({
+    prompt: 'Paste the SSH command from the Vast instance card',
+    placeHolder: 'ssh -p 41234 root@1.2.3.4 -L 8080:localhost:8080',
+    value: prev && `ssh -p ${prev.port} ${dest(prev)}${prev.forwards.map(f => ` -L ${f}`).join('')}`,
+    ignoreFocusOut: true,
+  });
+  if (!input) return;
+  const name = path.basename(dir).replace(/[^A-Za-z0-9-]/g, '-');
+  const box: Box = {
+    ...parseSsh(input),
+    dir: `${cfg().get<string>('remoteRoot', '/workspace')}/${name}`,
+    session: `vb-${name}`,
+  };
+
+  await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: 'Vast Box' },
+    async p => {
+      p.report({ message: 'checking ssh…' });
+      await run('ssh', [
+        ...sshOpts(box), '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', dest(box),
+        `mkdir -p ${q(box.dir)} && { command -v tmux >/dev/null || { echo 'tmux missing on remote: apt-get install -y tmux' >&2; exit 3; }; }`,
+      ]);
+
+      p.report({ message: 'creating sync session…' });
+      // Fails when no previous session exists, which is the normal case.
+      await run(mutagen(), ['sync', 'terminate', box.session]).catch(() => undefined);
+      const ignores = [...DEFAULT_IGNORES, ...gitignore(dir), ...cfg().get<string[]>('extraIgnores', [])];
+      await run(mutagen(), [
+        'sync', 'create',
+        '--name', box.session,
+        '--mode', 'two-way-resolved', // local wins conflicts
+        '--ignore-vcs',
+        ...ignores.map(i => `--ignore=${i}`),
+        dir,
+        `${box.user}@${box.host}:${box.port}:${box.dir}`,
+      ]);
+      saveBox(dir, box);
+
+      p.report({ message: 'initial sync…' });
+      await run(mutagen(), ['sync', 'flush', box.session]);
+    },
+  );
+
+  startPolling(box);
+  openTerminal(box);
+  vscode.window.showInformationMessage(`Vast Box: ${dir} ⇄ ${box.host}:${box.dir}`);
+}
+
+function openTerminal(box: Box) {
+  vscode.window
+    .createTerminal({
+      name: `vast ${box.host}`,
+      shellPath: 'ssh',
+      shellArgs: [
+        '-t', ...sshOpts(box), ...box.forwards.flatMap(f => ['-L', f]), dest(box),
+        `tmux new -A -s ${box.session} -c ${q(box.dir)}`,
+      ],
+    })
+    .show();
+}
+
+async function showStatus() {
+  const box = requireBox();
+  out.appendLine(await run(mutagen(), ['sync', 'list', '--long', box.session]));
+  out.show();
+}
+
+async function disconnect() {
+  const box = requireBox();
+  try {
+    await run(mutagen(), ['sync', 'flush', box.session]);
+  } catch (e) {
+    const go = await vscode.window.showWarningMessage(
+      `Final sync failed: ${errMsg(e)}\nDisconnect anyway? Remote changes not yet synced will NOT reach this machine.`,
+      { modal: true },
+      'Disconnect',
+    );
+    if (go !== 'Disconnect') return;
+  }
+  await run(mutagen(), ['sync', 'terminate', box.session]);
+  fs.unlinkSync(path.join(root(), ENV_FILE));
+  stopPolling();
+  bar.hide();
+  vscode.window.showInformationMessage('Vast Box: disconnected. Files on the box were left in place.');
+}
+
+function startPolling(box: Box) {
+  stopPolling();
+  const tick = async () => {
+    try {
+      const [s] = JSON.parse(await run(mutagen(), ['sync', 'list', box.session, '--template', '{{json .}}'], true));
+      if (!s) throw new Error(`mutagen has no session ${box.session}`);
+      const conflicts = s.conflicts?.length ?? 0;
+      const bad = Boolean(s.lastError) || conflicts > 0;
+      bar.text = `$(${bad ? 'warning' : 'sync'}) vast: ${s.status}${conflicts ? ` · ${conflicts} conflicts` : ''}`;
+      bar.tooltip = s.lastError || `${dest(box)}:${box.port} ⇄ ${box.dir}`;
+      bar.backgroundColor = bad ? new vscode.ThemeColor('statusBarItem.errorBackground') : undefined;
+    } catch (e) {
+      bar.text = '$(error) vast: sync down';
+      bar.tooltip = errMsg(e);
+      bar.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
+    }
+    bar.show();
+  };
+  tick();
+  timer = setInterval(tick, 5000);
+}
+
+function stopPolling() {
+  if (timer) clearInterval(timer);
+  timer = undefined;
+}
