@@ -1,0 +1,3 @@
+[submodule "third-party/mutagen"]
+	path = third-party/mutagen
+	url = https://github.com/aman-agrawal-flam/mutagen

@@ -13,6 +13,14 @@ rmpg status       mutagen sync status
 EOF
 }
 
+# Bundled fork by default (resolves through the PATH symlink); RMPG_MUTAGEN overrides.
+mgdir=$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../third-party/mutagen
+mutagen=${RMPG_MUTAGEN:-$mgdir/build/mutagen}
+mg() {
+  [[ -x $mutagen ]] || { echo "rmpg: no mutagen at $mutagen; build it: cd $mgdir && go run scripts/build.go" >&2; exit 2; }
+  "$mutagen" "$@"
+}
+
 root=$PWD
 until [[ -f $root/.rmpg.env ]]; do
   [[ $root == / ]] && { echo "rmpg: no .rmpg.env in $PWD or parents; run 'rm-pg: Connect' in VS Code" >&2; exit 2; }
@@ -26,7 +34,7 @@ ssh_=(ssh -p "$RMPG_PORT" -o StrictHostKeyChecking=accept-new)
 dest=$RMPG_USER@$RMPG_HOST
 
 flush() {
-  mutagen sync flush "$RMPG_SESSION" >/dev/null ||
+  mg sync flush "$RMPG_SESSION" >/dev/null ||
     { echo "rmpg: sync flush failed; refusing to run against stale code (see: rmpg status)" >&2; exit 3; }
 }
 
@@ -52,7 +60,7 @@ case $sub in
     ;;
   sh) exec "${ssh_[@]}" -t "$dest" "tmux new -A -s $RMPG_SESSION -c $(printf %q "$dir")" ;;
   sync) flush && echo "in sync" ;;
-  status) exec mutagen sync list --long "$RMPG_SESSION" ;;
+  status) mg sync list --long "$RMPG_SESSION" ;;
   "" | help | -h | --help) usage ;;
   *) usage >&2; exit 2 ;;
 esac

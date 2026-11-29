@@ -35,8 +35,8 @@
         },
         "rmpg.mutagenPath": {
           "type": "string",
-          "default": "mutagen",
-          "description": "Path to the mutagen binary."
+          "default": "",
+          "description": "Path to a mutagen binary. Empty = bundled third-party/mutagen/build/mutagen."
         }
       }
     }

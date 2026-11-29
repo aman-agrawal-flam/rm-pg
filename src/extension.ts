@@ -19,8 +19,10 @@ interface Box {
 let out: vscode.OutputChannel;
 let bar: vscode.StatusBarItem;
 let timer: NodeJS.Timeout | undefined;
+let extDir: string;
 
 export function activate(ctx: vscode.ExtensionContext) {
+  extDir = ctx.extensionPath;
   out = vscode.window.createOutputChannel('rm-pg');
   bar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   bar.command = 'rmpg.status';
@@ -59,7 +61,9 @@ function fail(e: unknown) {
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const cfg = () => vscode.workspace.getConfiguration('rmpg');
-const mutagen = () => cfg().get<string>('mutagenPath', 'mutagen');
+// Bundled fork by default; its agent bundle sits next to the binary in build/.
+const bundledMutagen = () => path.join(extDir, 'third-party', 'mutagen', 'build', 'mutagen');
+const mutagen = () => cfg().get<string>('mutagenPath') || bundledMutagen();
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const sshOpts = (b: Box) => ['-p', b.port, '-o', 'StrictHostKeyChecking=accept-new'];
 const dest = (b: Box) => `${b.user}@${b.host}`;
@@ -71,8 +75,10 @@ function run(cmd: string, args: string[], quiet = false): Promise<string> {
       if (!quiet && stderr.trim()) out.appendLine(stderr.trim());
       if (!err) return resolve(stdout);
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        const hint = cmd === mutagen() ? ' (build github.com/aman-agrawal-flam/mutagen per README, or set rmpg.mutagenPath)' : '';
-        return reject(new Error(`${cmd} not found on PATH${hint}`));
+        const hint = cmd === bundledMutagen()
+          ? ` (not built: cd ${path.join(extDir, 'third-party', 'mutagen')} && go run scripts/build.go)`
+          : '';
+        return reject(new Error(`${cmd} not found${hint}`));
       }
       reject(new Error(stderr.trim() || err.message));
     });
