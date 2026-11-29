@@ -4,8 +4,13 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 const ENV_FILE = '.rmpg.env';
-// Never synced: venvs/binaries differ by OS; .claude keeps Claude state on this machine.
-const DEFAULT_IGNORES = ['.venv', 'venv', 'node_modules', '__pycache__', '.claude', ENV_FILE];
+// Never synced: venvs/binaries differ by OS; .claude keeps Claude state on this machine; the rest are secrets.
+const DEFAULT_IGNORES = [
+  '.venv', 'venv', 'node_modules', '__pycache__', '.claude', ENV_FILE,
+  '.env*', '*.pem', '*.key', '*env.sh', 'id_rsa*', 'id_ed25519*', 'rclone*.conf',
+];
+// Names that look like credentials; Connect lists them so nothing leaks unnoticed.
+const SECRET_RE = /^\.env|env\.sh$|\.(pem|key|p12|pfx)$|^id_(rsa|ed25519|ecdsa)|^rclone.*\.conf$|^(credentials|secrets?|tokens?)(\.|$)/i;
 
 interface Box {
   user: string;
@@ -168,6 +173,50 @@ function gitignore(dir: string): string[] {
     .filter(l => l && !l.startsWith('#'));
 }
 
+// Rough gitignore matcher for the pre-sync summary only; Mutagen does the real matching.
+function matcher(patterns: string[]) {
+  const res = patterns
+    .filter(p => !p.startsWith('!'))
+    .map(p => {
+      const anchored = p.startsWith('/') || p.slice(0, -1).includes('/');
+      const body = p
+        .replace(/^\//, '')
+        .replace(/\/$/, '')
+        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+        .replace(/\*\*/g, '\0')
+        .replace(/\*/g, '[^/]*')
+        .replace(/\?/g, '[^/]')
+        .replace(/\0/g, '.*');
+      return new RegExp(anchored ? `^${body}(/|$)` : `(^|/)${body}(/|$)`);
+    });
+  return (rel: string) => res.some(r => r.test(rel));
+}
+
+// What would upload (approximate, see matcher) and which secret-looking files stay local / would leak.
+function survey(dir: string, ignored: (rel: string) => boolean) {
+  let files = 0;
+  let bytes = 0;
+  const kept: string[] = [];
+  const leaking: string[] = [];
+  const walk = (rel: string) => {
+    for (const e of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      const skip = e.name === '.git' || ignored(r);
+      if (e.isFile() && SECRET_RE.test(e.name)) (skip ? kept : leaking).push(r);
+      if (skip) continue;
+      if (e.isDirectory()) walk(r);
+      else if (e.isFile()) {
+        files++;
+        bytes += fs.statSync(path.join(dir, r)).size;
+      }
+    }
+  };
+  walk('');
+  return { files, bytes, kept, leaking };
+}
+
+const list = (xs: string[]) => xs.slice(0, 8).join(', ') + (xs.length > 8 ? ` …+${xs.length - 8} more` : '');
+
 async function connect() {
   const dir = root();
   const prev = loadBox();
@@ -185,6 +234,20 @@ async function connect() {
     session: `rmpg-${name}`,
   };
 
+  // Last look before anything leaves this machine.
+  const ignores = [...DEFAULT_IGNORES, ...gitignore(dir), ...cfg().get<string[]>('extraIgnores', [])];
+  const sv = survey(dir, matcher(ignores));
+  const detail = [
+    `${dir}\n→ ${box.host}:${box.dir}`,
+    `≈ ${sv.files} files, ${size(sv.bytes)}`,
+    sv.kept.length ? `Kept local (secret-looking): ${list(sv.kept)}` : '',
+    sv.leaking.length
+      ? `⚠️ WILL UPLOAD secret-looking files: ${list(sv.leaking)}\nAdd them to .gitignore or rmpg.extraIgnores to keep them local.`
+      : '',
+  ].filter(Boolean).join('\n\n');
+  const ok = sv.leaking.length ? 'Upload anyway' : 'Sync';
+  if ((await vscode.window.showWarningMessage('rm-pg: start two-way sync?', { modal: true, detail }, ok)) !== ok) return;
+
   await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title: 'rm-pg' },
     async p => {
@@ -197,7 +260,6 @@ async function connect() {
       p.report({ message: 'creating sync session (first run installs the Mutagen agent on the remote)…' });
       // Fails when no previous session exists, which is the normal case.
       await run(mutagen(), ['sync', 'terminate', box.session]).catch(() => undefined);
-      const ignores = [...DEFAULT_IGNORES, ...gitignore(dir), ...cfg().get<string[]>('extraIgnores', [])];
       await run(mutagen(), [
         'sync', 'create',
         '--name', box.session,
@@ -266,7 +328,7 @@ async function snapshot(session: string) {
   return s;
 }
 
-const mb = (n = 0) => `${(n / 1e6).toFixed(1)} MB`;
+const size = (n = 0) => (n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : `${(n / 1e6).toFixed(1)} MB`);
 
 // Phase + progress in words. Mutagen only knows byte sizes per file, so % is by file count.
 // staging-beta = files being received by the remote (upload); staging-alpha = by this Mac.
@@ -274,7 +336,7 @@ function describe(s: any): { text: string; file?: string } {
   const stage = (verb: string, p: any) =>
     p?.expectedFiles
       ? {
-          text: `${verb} ${p.receivedFiles}/${p.expectedFiles} files (${Math.floor((100 * p.receivedFiles) / p.expectedFiles)}%) · ${mb(p.totalReceivedSize)}`,
+          text: `${verb} ${p.receivedFiles}/${p.expectedFiles} files (${Math.floor((100 * p.receivedFiles) / p.expectedFiles)}%) · ${size(p.totalReceivedSize)}`,
           file: p.path,
         }
       : { text: `${verb}…` };
