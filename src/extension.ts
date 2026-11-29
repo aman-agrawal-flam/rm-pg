@@ -3,7 +3,7 @@ import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 
-const ENV_FILE = '.vastbox.env';
+const ENV_FILE = '.rmpg.env';
 // Never synced: venvs/binaries differ by OS; .claude keeps Claude state on this machine.
 const DEFAULT_IGNORES = ['.venv', 'venv', 'node_modules', '__pycache__', '.claude', ENV_FILE];
 
@@ -21,17 +21,17 @@ let bar: vscode.StatusBarItem;
 let timer: NodeJS.Timeout | undefined;
 
 export function activate(ctx: vscode.ExtensionContext) {
-  out = vscode.window.createOutputChannel('Vast Box');
+  out = vscode.window.createOutputChannel('rm-pg');
   bar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
-  bar.command = 'vastbox.status';
+  bar.command = 'rmpg.status';
   ctx.subscriptions.push(
     out,
     bar,
     { dispose: stopPolling },
-    command('vastbox.connect', connect),
-    command('vastbox.terminal', async () => openTerminal(requireBox())),
-    command('vastbox.status', showStatus),
-    command('vastbox.disconnect', disconnect),
+    command('rmpg.connect', connect),
+    command('rmpg.terminal', async () => openTerminal(requireBox())),
+    command('rmpg.status', showStatus),
+    command('rmpg.disconnect', disconnect),
   );
   try {
     const box = loadBox();
@@ -54,11 +54,11 @@ function fail(e: unknown) {
   const msg = errMsg(e);
   out.appendLine(`ERROR: ${msg}`);
   out.show(true);
-  vscode.window.showErrorMessage(`Vast Box: ${msg}`);
+  vscode.window.showErrorMessage(`rm-pg: ${msg}`);
 }
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
-const cfg = () => vscode.workspace.getConfiguration('vastbox');
+const cfg = () => vscode.workspace.getConfiguration('rmpg');
 const mutagen = () => cfg().get<string>('mutagenPath', 'mutagen');
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const sshOpts = (b: Box) => ['-p', b.port, '-o', 'StrictHostKeyChecking=accept-new'];
@@ -71,7 +71,7 @@ function run(cmd: string, args: string[], quiet = false): Promise<string> {
       if (!quiet && stderr.trim()) out.appendLine(stderr.trim());
       if (!err) return resolve(stdout);
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        const hint = cmd === mutagen() ? ' (build github.com/aman-agrawal-flam/mutagen per README, or set vastbox.mutagenPath)' : '';
+        const hint = cmd === mutagen() ? ' (build github.com/aman-agrawal-flam/mutagen per README, or set rmpg.mutagenPath)' : '';
         return reject(new Error(`${cmd} not found on PATH${hint}`));
       }
       reject(new Error(stderr.trim() || err.message));
@@ -119,34 +119,34 @@ function loadBox(): Box | undefined {
     const m = line.match(/^(\w+)='(.*)'$/);
     if (m) v[m[1]] = m[2].replace(/'\\''/g, "'");
   }
-  for (const k of ['VB_USER', 'VB_HOST', 'VB_PORT', 'VB_DIR', 'VB_SESSION']) {
-    if (!v[k]) throw new Error(`${ENV_FILE} is missing ${k}; run "Vast Box: Connect" again`);
+  for (const k of ['RMPG_USER', 'RMPG_HOST', 'RMPG_PORT', 'RMPG_DIR', 'RMPG_SESSION']) {
+    if (!v[k]) throw new Error(`${ENV_FILE} is missing ${k}; run "rm-pg: Connect" again`);
   }
   return {
-    user: v.VB_USER,
-    host: v.VB_HOST,
-    port: v.VB_PORT,
-    dir: v.VB_DIR,
-    session: v.VB_SESSION,
-    forwards: v.VB_FORWARDS ? v.VB_FORWARDS.split(' ') : [],
+    user: v.RMPG_USER,
+    host: v.RMPG_HOST,
+    port: v.RMPG_PORT,
+    dir: v.RMPG_DIR,
+    session: v.RMPG_SESSION,
+    forwards: v.RMPG_FORWARDS ? v.RMPG_FORWARDS.split(' ') : [],
   };
 }
 
 function requireBox(): Box {
   const box = loadBox();
-  if (!box) throw new Error('not connected; run "Vast Box: Connect"');
+  if (!box) throw new Error('not connected; run "rm-pg: Connect"');
   return box;
 }
 
-// Shell-sourceable so cli/vb can read the same file.
+// Shell-sourceable so cli/rmpg can read the same file.
 function saveBox(dir: string, b: Box) {
   const lines = [
-    ['VB_USER', b.user],
-    ['VB_HOST', b.host],
-    ['VB_PORT', b.port],
-    ['VB_DIR', b.dir],
-    ['VB_SESSION', b.session],
-    ['VB_FORWARDS', b.forwards.join(' ')],
+    ['RMPG_USER', b.user],
+    ['RMPG_HOST', b.host],
+    ['RMPG_PORT', b.port],
+    ['RMPG_DIR', b.dir],
+    ['RMPG_SESSION', b.session],
+    ['RMPG_FORWARDS', b.forwards.join(' ')],
   ].map(([k, v]) => `${k}=${q(v)}`);
   fs.writeFileSync(path.join(dir, ENV_FILE), lines.join('\n') + '\n');
 }
@@ -166,7 +166,7 @@ async function connect() {
   const dir = root();
   const prev = loadBox();
   const input = await vscode.window.showInputBox({
-    prompt: 'Paste the SSH command from the Vast instance card',
+    prompt: 'Paste the SSH command (e.g. from the Vast instance card)',
     placeHolder: 'ssh -p 41234 root@1.2.3.4 -L 8080:localhost:8080',
     value: prev && `ssh -p ${prev.port} ${dest(prev)}${prev.forwards.map(f => ` -L ${f}`).join('')}`,
     ignoreFocusOut: true,
@@ -176,11 +176,11 @@ async function connect() {
   const box: Box = {
     ...parseSsh(input),
     dir: `${cfg().get<string>('remoteRoot', '/workspace')}/${name}`,
-    session: `vb-${name}`,
+    session: `rmpg-${name}`,
   };
 
   await vscode.window.withProgress(
-    { location: vscode.ProgressLocation.Notification, title: 'Vast Box' },
+    { location: vscode.ProgressLocation.Notification, title: 'rm-pg' },
     async p => {
       p.report({ message: 'checking ssh…' });
       await run('ssh', [
@@ -210,13 +210,13 @@ async function connect() {
 
   startPolling(box);
   openTerminal(box);
-  vscode.window.showInformationMessage(`Vast Box: ${dir} ⇄ ${box.host}:${box.dir}`);
+  vscode.window.showInformationMessage(`rm-pg: ${dir} ⇄ ${box.host}:${box.dir}`);
 }
 
 function openTerminal(box: Box) {
   vscode.window
     .createTerminal({
-      name: `vast ${box.host}`,
+      name: `rm-pg ${box.host}`,
       shellPath: 'ssh',
       shellArgs: [
         '-t', ...sshOpts(box), ...box.forwards.flatMap(f => ['-L', f]), dest(box),
@@ -248,7 +248,7 @@ async function disconnect() {
   fs.unlinkSync(path.join(root(), ENV_FILE));
   stopPolling();
   bar.hide();
-  vscode.window.showInformationMessage('Vast Box: disconnected. Files on the box were left in place.');
+  vscode.window.showInformationMessage('rm-pg: disconnected. Files on the box were left in place.');
 }
 
 function startPolling(box: Box) {
@@ -259,11 +259,11 @@ function startPolling(box: Box) {
       if (!s) throw new Error(`mutagen has no session ${box.session}`);
       const conflicts = s.conflicts?.length ?? 0;
       const bad = Boolean(s.lastError) || conflicts > 0;
-      bar.text = `$(${bad ? 'warning' : 'sync'}) vast: ${s.status}${conflicts ? ` · ${conflicts} conflicts` : ''}`;
+      bar.text = `$(${bad ? 'warning' : 'sync'}) rm-pg: ${s.status}${conflicts ? ` · ${conflicts} conflicts` : ''}`;
       bar.tooltip = s.lastError || `${dest(box)}:${box.port} ⇄ ${box.dir}`;
       bar.backgroundColor = bad ? new vscode.ThemeColor('statusBarItem.errorBackground') : undefined;
     } catch (e) {
-      bar.text = '$(error) vast: sync down';
+      bar.text = '$(error) rm-pg: sync down';
       bar.tooltip = errMsg(e);
       bar.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
     }

@@ -1,7 +1,7 @@
 {
-  "name": "vast-box",
-  "displayName": "Vast Box",
-  "description": "Code stays local; a Vast/remote VM is only compute. Two-way Mutagen sync + tmux terminal over SSH.",
+  "name": "rm-pg",
+  "displayName": "rm-pg",
+  "description": "remote machine playground: code stays local, a remote VM (e.g. Vast) is only compute. Two-way Mutagen sync + tmux terminal over SSH.",
   "version": "0.1.0",
   "publisher": "local",
   "license": "UNLICENSED",
@@ -10,30 +10,30 @@
   },
   "main": "./out/extension.js",
   "activationEvents": [
-    "workspaceContains:.vastbox.env"
+    "workspaceContains:.rmpg.env"
   ],
   "contributes": {
     "commands": [
-      { "command": "vastbox.connect", "title": "Vast Box: Connect" },
-      { "command": "vastbox.terminal", "title": "Vast Box: Open Terminal" },
-      { "command": "vastbox.status", "title": "Vast Box: Show Sync Status" },
-      { "command": "vastbox.disconnect", "title": "Vast Box: Disconnect" }
+      { "command": "rmpg.connect", "title": "rm-pg: Connect" },
+      { "command": "rmpg.terminal", "title": "rm-pg: Open Terminal" },
+      { "command": "rmpg.status", "title": "rm-pg: Show Sync Status" },
+      { "command": "rmpg.disconnect", "title": "rm-pg: Disconnect" }
     ],
     "configuration": {
-      "title": "Vast Box",
+      "title": "rm-pg",
       "properties": {
-        "vastbox.remoteRoot": {
+        "rmpg.remoteRoot": {
           "type": "string",
           "default": "/workspace",
           "description": "Parent dir on the box; the project syncs to <remoteRoot>/<folder name>."
         },
-        "vastbox.extraIgnores": {
+        "rmpg.extraIgnores": {
           "type": "array",
           "items": { "type": "string" },
           "default": [],
           "description": "Extra Mutagen ignore patterns (gitignore-like). Applied on next Connect."
         },
-        "vastbox.mutagenPath": {
+        "rmpg.mutagenPath": {
           "type": "string",
           "default": "mutagen",
           "description": "Path to the mutagen binary."

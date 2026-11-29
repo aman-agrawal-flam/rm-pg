@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# rmpg: run things on the remote machine bound to this project by the rm-pg extension.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+rmpg run CMD...   sync, run CMD on the remote in the matching dir; streams output, returns its exit code
+rmpg bg CMD...    sync, run CMD in a new tmux window (survives disconnects); prints its log name
+rmpg log [NAME]   last 200 lines of a bg log (default: newest)
+rmpg sh           attach the project's tmux session
+rmpg sync         block until local and remote are identical
+rmpg status       mutagen sync status
+EOF
+}
+
+root=$PWD
+until [[ -f $root/.rmpg.env ]]; do
+  [[ $root == / ]] && { echo "rmpg: no .rmpg.env in $PWD or parents; run 'rm-pg: Connect' in VS Code" >&2; exit 2; }
+  root=$(dirname "$root")
+done
+# shellcheck source=/dev/null
+source "$root/.rmpg.env"
+
+dir=$RMPG_DIR${PWD#"$root"} # same subdirectory on the remote
+ssh_=(ssh -p "$RMPG_PORT" -o StrictHostKeyChecking=accept-new)
+dest=$RMPG_USER@$RMPG_HOST
+
+flush() {
+  mutagen sync flush "$RMPG_SESSION" >/dev/null ||
+    { echo "rmpg: sync flush failed; refusing to run against stale code (see: rmpg status)" >&2; exit 3; }
+}
+
+sub=${1:-}
+shift || true
+case $sub in
+  run)
+    [[ $# -gt 0 ]] || { usage >&2; exit 2; }
+    flush
+    exec "${ssh_[@]}" "$dest" "cd $(printf %q "$dir") && exec bash -lc $(printf %q "$*")"
+    ;;
+  bg)
+    [[ $# -gt 0 ]] || { usage >&2; exit 2; }
+    flush
+    name=rmpg-$(date +%H%M%S)-$$
+    log=/tmp/rmpg/$name.log
+    inner="cd $(printf %q "$dir") && { $*; } 2>&1 | tee $log; echo \"[rmpg exit \${PIPESTATUS[0]}]\" | tee -a $log; exec bash"
+    "${ssh_[@]}" "$dest" "mkdir -p /tmp/rmpg && { tmux has-session -t $RMPG_SESSION 2>/dev/null || tmux new -d -s $RMPG_SESSION -c $(printf %q "$RMPG_DIR"); } && tmux new-window -d -t $RMPG_SESSION: -n $name $(printf %q "bash -lc $(printf %q "$inner")")"
+    echo "started tmux window $name; output: rmpg log $name"
+    ;;
+  log)
+    "${ssh_[@]}" "$dest" "f=\$(ls -t /tmp/rmpg/${1:-*}.log 2>/dev/null | head -n1); [ -n \"\$f\" ] || { echo 'rmpg: no bg logs' >&2; exit 1; }; tail -n 200 \"\$f\""
+    ;;
+  sh) exec "${ssh_[@]}" -t "$dest" "tmux new -A -s $RMPG_SESSION -c $(printf %q "$dir")" ;;
+  sync) flush && echo "in sync" ;;
+  status) exec mutagen sync list --long "$RMPG_SESSION" ;;
+  "" | help | -h | --help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac
