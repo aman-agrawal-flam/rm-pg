@@ -14,11 +14,35 @@
   ],
   "contributes": {
     "commands": [
-      { "command": "rmpg.connect", "title": "rm-pg: Connect" },
-      { "command": "rmpg.terminal", "title": "rm-pg: Open Terminal" },
-      { "command": "rmpg.status", "title": "rm-pg: Show Sync Status" },
-      { "command": "rmpg.disconnect", "title": "rm-pg: Disconnect" }
+      { "command": "rmpg.connect", "title": "rm-pg: Connect", "icon": "$(plug)" },
+      { "command": "rmpg.terminal", "title": "rm-pg: Open Terminal", "icon": "$(terminal)" },
+      { "command": "rmpg.status", "title": "rm-pg: Show Sync Status", "icon": "$(output)" },
+      { "command": "rmpg.disconnect", "title": "rm-pg: Disconnect", "icon": "$(debug-disconnect)" }
     ],
+    "viewsContainers": {
+      "activitybar": [
+        { "id": "rmpg", "title": "rm-pg", "icon": "media/rmpg.svg" }
+      ]
+    },
+    "views": {
+      "rmpg": [
+        { "id": "rmpg.view", "name": "Remote" }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "rmpg.view",
+        "contents": "Not connected.\n[Connect](command:rmpg.connect)\nPick a folder to sync, then paste the SSH command from your Vast instance."
+      }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "rmpg.connect", "when": "view == rmpg.view", "group": "navigation@1" },
+        { "command": "rmpg.terminal", "when": "view == rmpg.view && rmpg.connected", "group": "navigation@2" },
+        { "command": "rmpg.status", "when": "view == rmpg.view && rmpg.connected", "group": "navigation@3" },
+        { "command": "rmpg.disconnect", "when": "view == rmpg.view && rmpg.connected", "group": "navigation@4" }
+      ]
+    },
     "configuration": {
       "title": "rm-pg",
       "properties": {

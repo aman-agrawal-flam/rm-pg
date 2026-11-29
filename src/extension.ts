@@ -28,6 +28,52 @@ let timer: NodeJS.Timeout | undefined;
 let extDir: string;
 let state: vscode.Memento;
 
+// Sidebar: a flat list of rows rebuilt on every poll; empty list shows the welcome/Connect view.
+interface Row {
+  label: string;
+  description?: string;
+  icon: string;
+  tooltip?: string;
+  command?: vscode.Command;
+}
+let rows: Row[] = [];
+const rowsChanged = new vscode.EventEmitter<void>();
+const tree: vscode.TreeDataProvider<Row> = {
+  onDidChangeTreeData: rowsChanged.event,
+  getChildren: () => rows,
+  getTreeItem: r =>
+    Object.assign(new vscode.TreeItem(r.label), {
+      description: r.description,
+      iconPath: new vscode.ThemeIcon(r.icon),
+      tooltip: r.tooltip ?? r.description,
+      command: r.command,
+    }),
+};
+
+function setRows(next: Row[]) {
+  rows = next;
+  rowsChanged.fire();
+  vscode.commands.executeCommand('setContext', 'rmpg.connected', next.length > 0);
+}
+
+// Folder + remote rows shared by the healthy and the broken state.
+const placeRows = (box: Box): Row[] => [
+  {
+    label: path.basename(box.local),
+    description: box.local,
+    icon: 'folder',
+    tooltip: `${box.local}\nclick: reveal in Finder`,
+    command: { command: 'revealFileInOS', title: 'Reveal', arguments: [vscode.Uri.file(box.local)] },
+  },
+  {
+    label: `${box.host}:${box.port}`,
+    description: box.dir,
+    icon: 'remote',
+    tooltip: `${dest(box)}:${box.port}:${box.dir}\nclick: open tmux terminal`,
+    command: { command: 'rmpg.terminal', title: 'Open Terminal' },
+  },
+];
+
 export function activate(ctx: vscode.ExtensionContext) {
   extDir = ctx.extensionPath;
   state = ctx.workspaceState;
@@ -37,6 +83,8 @@ export function activate(ctx: vscode.ExtensionContext) {
   ctx.subscriptions.push(
     out,
     bar,
+    rowsChanged,
+    vscode.window.registerTreeDataProvider('rmpg.view', tree),
     { dispose: stopPolling },
     command('rmpg.connect', connect),
     command('rmpg.terminal', async () => openTerminal(requireBox())),
@@ -46,6 +94,7 @@ export function activate(ctx: vscode.ExtensionContext) {
   try {
     const box = loadBox();
     if (box) startPolling(box);
+    else setRows([]);
   } catch (e) {
     fail(e);
   }
@@ -335,6 +384,7 @@ async function disconnect() {
   await state.update('rmpg.local', undefined);
   stopPolling();
   bar.hide();
+  setRows([]);
   vscode.window.showInformationMessage('rm-pg: disconnected. Files on the box were left in place.');
 }
 
@@ -404,10 +454,19 @@ function startPolling(box: Box) {
       bar.text = `$(${icon}) rm-pg: ${d.text}${conflicts ? ` · ${conflicts} conflicts` : ''}`;
       bar.tooltip = s.lastError || [d.file, `${dest(box)}:${box.port} ⇄ ${box.dir}`].filter(Boolean).join('\n');
       bar.backgroundColor = bad ? new vscode.ThemeColor('statusBarItem.errorBackground') : undefined;
+      const status: vscode.Command = { command: 'rmpg.status', title: 'Show Sync Status' };
+      setRows([
+        { label: d.text, icon, description: s.status, command: status },
+        ...(d.file ? [{ label: d.file, icon: 'file', description: 'transferring' }] : []),
+        ...placeRows(box),
+        ...(conflicts ? [{ label: `${conflicts} conflicts`, icon: 'warning', description: 'your Mac wins', command: status }] : []),
+        ...(s.lastError ? [{ label: s.lastError, icon: 'error', command: status }] : []),
+      ]);
     } catch (e) {
       bar.text = '$(error) rm-pg: sync down';
       bar.tooltip = errMsg(e);
       bar.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
+      setRows([{ label: 'sync down', icon: 'error', description: errMsg(e) }, ...placeRows(box)]);
     }
     bar.show();
   };
