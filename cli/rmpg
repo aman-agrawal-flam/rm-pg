@@ -31,7 +31,7 @@ done
 source "$root/.rmpg.env"
 
 dir=$RMPG_DIR${PWD#"$root"} # same subdirectory on the remote
-ssh_=(ssh -p "$RMPG_PORT" -o StrictHostKeyChecking=accept-new)
+ssh_=(ssh -p "$RMPG_PORT" -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR) # ERROR: no Vast banner, real errors still shown
 dest=$RMPG_USER@$RMPG_HOST
 
 # Go template over pkg/api/models/synchronization.Session: phase + file progress, no jq needed.

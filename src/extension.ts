@@ -122,7 +122,8 @@ const cfg = () => vscode.workspace.getConfiguration('rmpg');
 const bundledMutagen = () => path.join(extDir, 'third-party', 'mutagen', 'build', 'mutagen');
 const mutagen = () => cfg().get<string>('mutagenPath') || bundledMutagen();
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-const sshOpts = (b: Box) => ['-p', b.port, '-o', 'StrictHostKeyChecking=accept-new'];
+// LogLevel=ERROR hides Vast's login banner but keeps real errors (e.g. host key changed).
+const sshOpts = (b: Box) => ['-p', b.port, '-o', 'StrictHostKeyChecking=accept-new', '-o', 'LogLevel=ERROR'];
 const dest = (b: Box) => `${b.user}@${b.host}`;
 
 function run(cmd: string, args: string[], quiet = false): Promise<string> {
@@ -167,8 +168,11 @@ function parseSsh(input: string): Pick<Box, 'user' | 'host' | 'port' | 'forwards
 }
 
 // This window remembers which folder it synced; the folder's .rmpg.env holds the rest.
+// Fallback: a .rmpg.env in an open workspace folder (connected by an older version or another window).
 function loadBox(): Box | undefined {
-  const local = state.get<string>('rmpg.local');
+  const local =
+    state.get<string>('rmpg.local') ??
+    vscode.workspace.workspaceFolders?.map(f => f.uri.fsPath).find(p => fs.existsSync(path.join(p, ENV_FILE)));
   if (!local) return undefined;
   const file = path.join(local, ENV_FILE);
   if (!fs.existsSync(file)) return undefined;
