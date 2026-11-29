@@ -367,12 +367,13 @@ async function connect() {
         `${box.user}@${box.host}:${box.port}:${box.dir}`,
       ]);
       await saveBox(box);
+      // The session exists from here on: show it even if the initial sync below fails.
+      startPolling(box);
 
       await flushWithProgress(p, box.session, 'initial sync');
     },
   );
 
-  startPolling(box);
   openTerminal(box);
   vscode.window.showInformationMessage(`rm-pg: ${dir} ⇄ ${box.host}:${box.dir}`);
 }
