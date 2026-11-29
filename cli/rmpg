@@ -12,6 +12,7 @@ rmpg sync         block until local and remote are identical
 rmpg status       mutagen sync status
 EOF
 }
+case ${1:-} in "" | help | -h | --help) usage; exit 0 ;; esac
 
 # Bundled fork by default (resolves through the PATH symlink); RMPG_MUTAGEN overrides.
 mgdir=$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../third-party/mutagen
@@ -61,6 +62,5 @@ case $sub in
   sh) exec "${ssh_[@]}" -t "$dest" "tmux new -A -s $RMPG_SESSION -c $(printf %q "$dir")" ;;
   sync) flush && echo "in sync" ;;
   status) mg sync list --long "$RMPG_SESSION" ;;
-  "" | help | -h | --help) usage ;;
   *) usage >&2; exit 2 ;;
 esac
