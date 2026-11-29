@@ -77,6 +77,9 @@ const placeRows = (box: Box): Row[] => [
 export function activate(ctx: vscode.ExtensionContext) {
   extDir = ctx.extensionPath;
   state = ctx.workspaceState;
+  const view = vscode.window.createTreeView('rmpg.view', { treeDataProvider: tree });
+  // Opening the panel re-checks for a connection made elsewhere (another window, the CLI, an older version).
+  view.onDidChangeVisibility(e => e.visible && !timer && adopt());
   out = vscode.window.createOutputChannel('rm-pg');
   bar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   bar.command = 'rmpg.status';
@@ -84,7 +87,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     out,
     bar,
     rowsChanged,
-    vscode.window.registerTreeDataProvider('rmpg.view', tree),
+    view,
     { dispose: stopPolling },
     command('rmpg.connect', connect),
     command('rmpg.terminal', async () => openTerminal(requireBox())),
@@ -94,7 +97,10 @@ export function activate(ctx: vscode.ExtensionContext) {
   try {
     const box = loadBox();
     if (box) startPolling(box);
-    else setRows([]);
+    else {
+      setRows([]);
+      adopt();
+    }
   } catch (e) {
     fail(e);
   }
@@ -193,6 +199,28 @@ function loadBox(): Box | undefined {
     session: v.RMPG_SESSION,
     forwards: v.RMPG_FORWARDS ? v.RMPG_FORWARDS.split(' ') : [],
   };
+}
+
+// Machine-wide fallback: Mutagen knows every rm-pg session, whichever window or version created it.
+// Prefers the session whose folder overlaps this window's workspace.
+async function discover(): Promise<Box | undefined> {
+  const raw = (await run(mutagen(), ['sync', 'list', '--template', '{{json .}}'], true)).trim();
+  const sessions: any[] = (raw && JSON.parse(raw)) || [];
+  const locals: string[] = sessions
+    .filter(s => s.name?.startsWith('rmpg-') && s.alpha?.path && fs.existsSync(path.join(s.alpha.path, ENV_FILE)))
+    .map(s => s.alpha.path);
+  const ws = vscode.workspace.workspaceFolders?.map(f => f.uri.fsPath) ?? [];
+  const overlaps = (l: string) => ws.some(w => w === l || w.startsWith(l + path.sep) || l.startsWith(w + path.sep));
+  const local = locals.find(overlaps) ?? locals[0];
+  if (!local) return undefined;
+  await state.update('rmpg.local', local);
+  return loadBox();
+}
+
+function adopt() {
+  discover()
+    .then(box => box && startPolling(box))
+    .catch(e => out.appendLine(`looking for existing connection failed: ${errMsg(e)}`));
 }
 
 function requireBox(): Box {
