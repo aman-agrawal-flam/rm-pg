@@ -17,6 +17,7 @@ interface Box {
   host: string;
   port: string;
   forwards: string[];
+  local: string; // folder on this Mac, picked on Connect (any folder, not tied to the workspace)
   dir: string;
   session: string;
 }
@@ -25,9 +26,11 @@ let out: vscode.OutputChannel;
 let bar: vscode.StatusBarItem;
 let timer: NodeJS.Timeout | undefined;
 let extDir: string;
+let state: vscode.Memento;
 
 export function activate(ctx: vscode.ExtensionContext) {
   extDir = ctx.extensionPath;
+  state = ctx.workspaceState;
   out = vscode.window.createOutputChannel('rm-pg');
   bar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   bar.command = 'rmpg.status';
@@ -90,12 +93,6 @@ function run(cmd: string, args: string[], quiet = false): Promise<string> {
   });
 }
 
-function root(): string {
-  const f = vscode.workspace.workspaceFolders;
-  if (!f?.length) throw new Error('open a folder first');
-  return f[0].uri.fsPath;
-}
-
 // Accepts Vast's card text, e.g. "Direct ssh connect: ssh -p 41234 root@1.2.3.4 -L 8080:localhost:8080".
 function parseSsh(input: string): Pick<Box, 'user' | 'host' | 'port' | 'forwards'> {
   const t = input.trim().split(/\s+/);
@@ -120,10 +117,11 @@ function parseSsh(input: string): Pick<Box, 'user' | 'host' | 'port' | 'forwards
   return { user, host, port, forwards };
 }
 
+// This window remembers which folder it synced; the folder's .rmpg.env holds the rest.
 function loadBox(): Box | undefined {
-  const f = vscode.workspace.workspaceFolders?.[0];
-  if (!f) return undefined;
-  const file = path.join(f.uri.fsPath, ENV_FILE);
+  const local = state.get<string>('rmpg.local');
+  if (!local) return undefined;
+  const file = path.join(local, ENV_FILE);
   if (!fs.existsSync(file)) return undefined;
   const v: Record<string, string> = {};
   for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
@@ -137,6 +135,7 @@ function loadBox(): Box | undefined {
     user: v.RMPG_USER,
     host: v.RMPG_HOST,
     port: v.RMPG_PORT,
+    local,
     dir: v.RMPG_DIR,
     session: v.RMPG_SESSION,
     forwards: v.RMPG_FORWARDS ? v.RMPG_FORWARDS.split(' ') : [],
@@ -150,7 +149,7 @@ function requireBox(): Box {
 }
 
 // Shell-sourceable so cli/rmpg can read the same file.
-function saveBox(dir: string, b: Box) {
+async function saveBox(b: Box) {
   const lines = [
     ['RMPG_USER', b.user],
     ['RMPG_HOST', b.host],
@@ -159,7 +158,8 @@ function saveBox(dir: string, b: Box) {
     ['RMPG_SESSION', b.session],
     ['RMPG_FORWARDS', b.forwards.join(' ')],
   ].map(([k, v]) => `${k}=${q(v)}`);
-  fs.writeFileSync(path.join(dir, ENV_FILE), lines.join('\n') + '\n');
+  fs.writeFileSync(path.join(b.local, ENV_FILE), lines.join('\n') + '\n');
+  await state.update('rmpg.local', b.local);
 }
 
 // Root .gitignore only; Mutagen's ignore syntax is gitignore-like.
@@ -218,8 +218,17 @@ function survey(dir: string, ignored: (rel: string) => boolean) {
 const list = (xs: string[]) => xs.slice(0, 8).join(', ') + (xs.length > 8 ? ` …+${xs.length - 8} more` : '');
 
 async function connect() {
-  const dir = root();
   const prev = loadBox();
+  const picked = await vscode.window.showOpenDialog({
+    canSelectFolders: true,
+    canSelectFiles: false,
+    canSelectMany: false,
+    defaultUri: prev ? vscode.Uri.file(prev.local) : vscode.workspace.workspaceFolders?.[0]?.uri,
+    openLabel: 'Sync this folder',
+    title: 'rm-pg: folder to sync with the remote',
+  });
+  if (!picked?.length) return;
+  const dir = picked[0].fsPath;
   const input = await vscode.window.showInputBox({
     prompt: 'Paste the SSH command (e.g. from the Vast instance card)',
     placeHolder: 'ssh -p 41234 root@1.2.3.4 -L 8080:localhost:8080',
@@ -230,6 +239,7 @@ async function connect() {
   const name = path.basename(dir).replace(/[^A-Za-z0-9-]/g, '-');
   const box: Box = {
     ...parseSsh(input),
+    local: dir,
     dir: `${cfg().get<string>('remoteRoot', '/workspace')}/${name}`,
     session: `rmpg-${name}`,
   };
@@ -260,6 +270,12 @@ async function connect() {
       p.report({ message: 'creating sync session (first run installs the Mutagen agent on the remote)…' });
       // Fails when no previous session exists, which is the normal case.
       await run(mutagen(), ['sync', 'terminate', box.session]).catch(() => undefined);
+      // One sync per window: switching folders stops the old one (its files stay on both sides).
+      if (prev && prev.session !== box.session) {
+        await run(mutagen(), ['sync', 'terminate', prev.session])
+          .catch(e => out.appendLine(`old session ${prev.session} already gone: ${errMsg(e)}`));
+        fs.rmSync(path.join(prev.local, ENV_FILE), { force: true });
+      }
       await run(mutagen(), [
         'sync', 'create',
         '--name', box.session,
@@ -269,7 +285,7 @@ async function connect() {
         dir,
         `${box.user}@${box.host}:${box.port}:${box.dir}`,
       ]);
-      saveBox(dir, box);
+      await saveBox(box);
 
       await flushWithProgress(p, box.session, 'initial sync');
     },
@@ -315,7 +331,8 @@ async function disconnect() {
     if (go !== 'Disconnect') return;
   }
   await run(mutagen(), ['sync', 'terminate', box.session]);
-  fs.unlinkSync(path.join(root(), ENV_FILE));
+  fs.rmSync(path.join(box.local, ENV_FILE), { force: true });
+  await state.update('rmpg.local', undefined);
   stopPolling();
   bar.hide();
   vscode.window.showInformationMessage('rm-pg: disconnected. Files on the box were left in place.');
