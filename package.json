@@ -5,6 +5,7 @@
   "version": "0.1.0",
   "publisher": "local",
   "license": "UNLICENSED",
+  "repository": { "type": "git", "url": "https://github.com/aman-agrawal-flam/rm-pg" },
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -66,6 +67,7 @@
     }
   },
   "scripts": {
+    "vscode:prepublish": "npm run compile",
     "compile": "tsc -p .",
     "watch": "tsc -watch -p ."
   },

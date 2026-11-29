@@ -1,0 +1,8 @@
+**
+!out/extension.js
+!media/**
+!cli/rmpg
+!README.md
+!third-party/mutagen/LICENSE
+!third-party/mutagen/build/mutagen
+!third-party/mutagen/build/mutagen-agents.tar.gz

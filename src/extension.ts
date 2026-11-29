@@ -76,6 +76,14 @@ const placeRows = (box: Box): Row[] => [
 
 export function activate(ctx: vscode.ExtensionContext) {
   extDir = ctx.extensionPath;
+  // VSIX installs can drop the executable bit; the bundled tools need it.
+  for (const f of [bundledMutagen(), path.join(extDir, 'cli', 'rmpg')]) {
+    try {
+      fs.chmodSync(f, 0o755);
+    } catch {
+      // not bundled (source checkout before mutagen is built): run() reports how to build it
+    }
+  }
   state = ctx.workspaceState;
   const view = vscode.window.createTreeView('rmpg.view', { treeDataProvider: tree });
   // Opening the panel re-checks for a connection made elsewhere (another window, the CLI, an older version).

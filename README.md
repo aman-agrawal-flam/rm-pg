@@ -17,6 +17,19 @@ Code, git, Claude sessions and memory stay on your Mac. The remote machine (Vast
 
 ## 2. Install (once)
 
+### From a release (Apple Silicon Mac)
+
+Download `rm-pg-<version>.vsix` from the repo's Releases page (bundles the Mutagen fork; no Go or Node needed):
+
+```sh
+code --install-extension rm-pg-0.1.0.vsix
+mkdir -p ~/.local/bin && ln -sf ~/.vscode/extensions/local.rm-pg-0.1.0/cli/rmpg ~/.local/bin/rmpg
+```
+
+Reload VS Code. Skip the source install below. Don't use both: they share the extension id.
+
+### From source
+
 Run every line from the `rm-pg/` folder.
 
 ```sh
