@@ -95,6 +95,9 @@ Connect writes `.rmpg.env` (host/port) into the synced folder; `rmpg` finds it f
 
 **Sidebar** (rm-pg icon in the activity bar): live status, file being transferred, local folder (click: reveal in Finder), remote (click: open tmux terminal), conflicts/errors. Title-bar buttons: Connect, Open Terminal, Show Sync Status, Disconnect.
 
+**Compute** (in the sidebar, refreshed every 5 s while it is open, over one reused ssh connection):
+per GPU utilization, VRAM, power, temperature, SM clock (`nvidia-smi`); CPU % of the container's quota and RAM vs its limit (cgroups — the box's `/proc` shows the whole shared host); **Jobs** = processes holding GPU memory, labelled training / inference from their command line (a guess; the command is shown). TFLOPS is shown as not measurable: achieved FLOPs need DCGM profiling counters, which Vast boxes don't expose, and GPU utilization is time-busy, not throughput.
+
 **VS Code commands**
 
 | Command | Does |
