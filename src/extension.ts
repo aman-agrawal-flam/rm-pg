@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
+import * as os from 'os';
 
 const ENV_FILE = '.rmpg.env';
 // Never synced: venvs/binaries differ by OS; .claude keeps Claude state on this machine; the rest are secrets.
@@ -35,25 +36,34 @@ interface Row {
   icon: string;
   tooltip?: string;
   command?: vscode.Command;
+  id?: string; // stable id keeps a section's expanded/collapsed state across refreshes
+  children?: Row[];
 }
+let view: vscode.TreeView<Row>;
 let rows: Row[] = [];
+let syncRows: Row[] = [];
+let computeRow: Row | undefined;
 const rowsChanged = new vscode.EventEmitter<void>();
 const tree: vscode.TreeDataProvider<Row> = {
   onDidChangeTreeData: rowsChanged.event,
-  getChildren: () => rows,
+  getChildren: r => (r ? r.children ?? [] : rows),
   getTreeItem: r =>
-    Object.assign(new vscode.TreeItem(r.label), {
-      description: r.description,
-      iconPath: new vscode.ThemeIcon(r.icon),
-      tooltip: r.tooltip ?? r.description,
-      command: r.command,
-    }),
+    Object.assign(
+      new vscode.TreeItem(r.label, r.children ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None),
+      { id: r.id, description: r.description, iconPath: new vscode.ThemeIcon(r.icon), tooltip: r.tooltip ?? r.description, command: r.command },
+    ),
 };
 
-function setRows(next: Row[]) {
-  rows = next;
+function render() {
+  rows = syncRows.length ? [...syncRows, ...(computeRow ? [computeRow] : [])] : [];
   rowsChanged.fire();
-  vscode.commands.executeCommand('setContext', 'rmpg.connected', next.length > 0);
+  vscode.commands.executeCommand('setContext', 'rmpg.connected', rows.length > 0);
+}
+
+function setRows(next: Row[]) {
+  syncRows = next;
+  if (!next.length) computeRow = undefined;
+  render();
 }
 
 // Folder + remote rows shared by the healthy and the broken state.
@@ -85,7 +95,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     }
   }
   state = ctx.workspaceState;
-  const view = vscode.window.createTreeView('rmpg.view', { treeDataProvider: tree });
+  view = vscode.window.createTreeView('rmpg.view', { treeDataProvider: tree });
   // Opening the panel re-checks for a connection made elsewhere (another window, the CLI, an older version).
   view.onDidChangeVisibility(e => e.visible && !timer && adopt());
   out = vscode.window.createOutputChannel('rm-pg');
@@ -513,9 +523,136 @@ function startPolling(box: Box) {
   };
   tick();
   timer = setInterval(tick, 2000);
+  startStats(box);
 }
 
 function stopPolling() {
   if (timer) clearInterval(timer);
   timer = undefined;
+  if (statsTimer) clearInterval(statsTimer);
+  statsTimer = undefined;
+  lastCpu = undefined;
+}
+
+// ---- Compute section: one ssh call per poll. Container numbers come from cgroups (v1 or v2):
+// /proc/stat and /proc/meminfo on a Vast box describe the whole shared host, not this instance.
+const PROBE = [
+  'echo T $(date +%s%N)',
+  "nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,power.draw,power.limit,temperature.gpu,clocks.sm,clocks.max.sm --format=csv,noheader,nounits | sed 's/^/G /'",
+  "nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits | sed 's/^/P /'",
+  "echo C $(cat /sys/fs/cgroup/cpuacct/cpuacct.usage 2>/dev/null || awk '/^usage_usec/{printf \"%d\", $2*1000}' /sys/fs/cgroup/cpu.stat)",
+  'echo Q $(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us /sys/fs/cgroup/cpu/cpu.cfs_period_us 2>/dev/null || cat /sys/fs/cgroup/cpu.max) $(nproc)',
+  "echo M $(cat /sys/fs/cgroup/memory/memory.usage_in_bytes /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.max) $(awk '/^(total_)?inactive_file /{print $2; exit}' /sys/fs/cgroup/memory/memory.stat /sys/fs/cgroup/memory.stat 2>/dev/null)",
+  "ps -eo pid=,etimes=,pcpu=,args= --sort=-pcpu | head -60 | sed 's/^/J /'",
+].join('; ');
+
+let statsTimer: NodeJS.Timeout | undefined;
+let lastCpu: { t: number; ns: number } | undefined;
+
+const gb = (mib: number) => `${(mib / 1024).toFixed(1)}`;
+const num = (s: string | undefined) => (s === undefined || /N\/A|\[/.test(s) ? NaN : Number(s));
+const fmtNum = (n: number, d = 0) => (Number.isFinite(n) ? n.toFixed(d) : '?');
+const elapsed = (sec: number) =>
+  sec >= 3600 ? `${Math.floor(sec / 3600)}h${String(Math.floor((sec % 3600) / 60)).padStart(2, '0')}m` : `${Math.floor(sec / 60)}m${String(sec % 60).padStart(2, '0')}s`;
+
+// Training / inference is a guess from the command line; the full command is always shown next to it.
+function jobKind(args: string): { kind: string; icon: string } {
+  if (/train/i.test(args)) return { kind: 'training', icon: 'flame' };
+  if (/infer|render|variants|flowpaste|vdrive|predict|eval|sample|serve|generate/i.test(args)) return { kind: 'inference', icon: 'play' };
+  return { kind: 'job', icon: 'gear' };
+}
+
+function computeRows(text: string): Row[] {
+  const lines = text.split('\n');
+  const get = (k: string) => lines.filter(l => l.startsWith(`${k} `)).map(l => l.slice(k.length + 1).trim());
+  const out: Row[] = [];
+
+  for (const g of get('G').map(l => l.split(',').map(s => s.trim()))) {
+    const [idx, name, util, used, total, pw, pwMax, temp, clk, clkMax] = g;
+    out.push({
+      label: `GPU${idx} ${fmtNum(num(util))}%`,
+      description: `VRAM ${gb(num(used))}/${gb(num(total))} GB · ${fmtNum(num(pw))}/${fmtNum(num(pwMax))} W · ${fmtNum(num(temp))}°C · SM ${fmtNum(num(clk) / 1000, 2)}/${fmtNum(num(clkMax) / 1000, 2)} GHz`,
+      icon: 'circuit-board',
+      tooltip: `${name}\nutilization = share of time a kernel ran (not FLOPs)`,
+    });
+  }
+
+  const t = Number(get('T')[0]);
+  const ns = Number(get('C')[0]);
+  const [q, p, n] = (get('Q')[0] ?? '').split(/\s+/);
+  const cores = Number(q) > 0 && Number(p) > 0 ? Number(q) / Number(p) : Number(n);
+  const cpu = lastCpu && Number.isFinite(ns) && t > lastCpu.t ? ((ns - lastCpu.ns) / (t - lastCpu.t) / cores) * 100 : NaN;
+  if (Number.isFinite(ns) && Number.isFinite(t)) lastCpu = { t, ns };
+  out.push({ label: `CPU ${fmtNum(cpu)}%`, description: `of ${fmtNum(cores, 1)} cores (container quota)`, icon: 'server-process' });
+
+  const [usage, limit, inactive] = (get('M')[0] ?? '').split(/\s+/).map(Number);
+  const used = (usage - (inactive || 0)) / 1e9;
+  out.push({
+    label: `RAM ${fmtNum(used, 1)} GB`,
+    description: Number.isFinite(limit) && limit < 1e15 ? `of ${fmtNum(limit / 1e9, 0)} GB (container limit)` : 'container (no limit)',
+    icon: 'database',
+  });
+
+  out.push({
+    label: 'TFLOPS: not measurable here',
+    description: 'needs DCGM profiling counters',
+    icon: 'info',
+    tooltip: 'Achieved FLOPs need NVIDIA DCGM (or Nsight) profiling counters, which this box does not expose.\nGPU utilization is the share of time a kernel ran, not throughput, so it is not converted into TFLOPS.',
+  });
+
+  // Jobs: processes holding GPU memory (the reliable signal); same-command processes (e.g. DDP ranks) folded together.
+  const gpuMem = new Map(get('P').map(l => l.split(',').map(s => s.trim())).map(([pid, mib]) => [pid, Number(mib)]));
+  const seen = new Map<string, Row & { n: number }>();
+  for (const l of get('J')) {
+    const m = l.match(/^(\d+)\s+(\d+)\s+([\d.]+)\s+(.*)$/);
+    if (!m) continue;
+    const [, pid, secs, , args] = m;
+    if (!gpuMem.has(pid)) continue;
+    const prev = seen.get(args);
+    if (prev) { prev.n++; continue; }
+    const { kind, icon } = jobKind(args);
+    const short = args.replace(/\S*\/(?=[^/\s]+)/g, '');
+    seen.set(args, {
+      n: 0,
+      label: `${kind} · ${elapsed(Number(secs))}`,
+      description: `${gb(gpuMem.get(pid)!)} GB VRAM · ${short}`,
+      icon,
+      tooltip: `pid ${pid}\n${args}\n(kind guessed from the command line)`,
+    });
+    gpuMem.delete(pid);
+  }
+  const jobs: Row[] = [...seen.values()].map(({ n, ...r }) => (n ? { ...r, label: `${r.label} (×${n + 1})` } : r));
+  for (const [pid, mib] of gpuMem) jobs.push({ label: `GPU process ${pid}`, description: `${gb(mib)} GB VRAM · not visible from this container's ps`, icon: 'question' });
+  out.push(
+    jobs.length
+      ? { label: `Jobs (${jobs.length})`, icon: 'pulse', id: 'rmpg.jobs', children: jobs }
+      : { label: 'No training or inference running', icon: 'circle-slash' },
+  );
+  return out;
+}
+
+function startStats(box: Box) {
+  if (statsTimer) clearInterval(statsTimer);
+  lastCpu = undefined;
+  // ControlMaster: one reused ssh connection; Vast's proxy takes seconds per new handshake.
+  const ssh = [
+    ...sshOpts(box), '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+    '-o', 'ControlMaster=auto', '-o', `ControlPath=${path.join(os.homedir(), '.ssh', 'rmpg-%C')}`, '-o', 'ControlPersist=120',
+    dest(box), PROBE,
+  ];
+  let busy = false;
+  const tick = async () => {
+    if (busy || !view?.visible) return; // only while the sidebar is open; never overlap slow polls
+    busy = true;
+    try {
+      computeRow = { label: 'Compute', icon: 'dashboard', id: 'rmpg.compute', description: new Date().toLocaleTimeString(), children: computeRows(await run('ssh', ssh, true)) };
+    } catch (e) {
+      computeRow = { label: 'Compute stats unavailable', icon: 'error', id: 'rmpg.compute', description: errMsg(e), tooltip: errMsg(e) };
+    } finally {
+      busy = false;
+    }
+    if (syncRows.length) render();
+  };
+  tick();
+  statsTimer = setInterval(tick, 5000);
 }
