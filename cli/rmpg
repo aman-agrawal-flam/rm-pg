@@ -34,8 +34,21 @@ dir=$RMPG_DIR${PWD#"$root"} # same subdirectory on the remote
 ssh_=(ssh -p "$RMPG_PORT" -o StrictHostKeyChecking=accept-new)
 dest=$RMPG_USER@$RMPG_HOST
 
+# Go template over pkg/api/models/synchronization.Session: phase + file progress, no jq needed.
+progress_tpl='{{range .}}{{.Status.Description}}{{with .Beta.EndpointState}}{{with .StagingProgress}}: uploading {{.ReceivedFiles}}/{{.ExpectedFiles}} files{{end}}{{end}}{{with .Alpha.EndpointState}}{{with .StagingProgress}}: downloading {{.ReceivedFiles}}/{{.ExpectedFiles}} files{{end}}{{end}}{{end}}'
+
 flush() {
-  mg sync flush "$RMPG_SESSION" >/dev/null ||
+  mg sync flush "$RMPG_SESSION" >/dev/null &
+  local pid=$!
+  # Live progress line only for a human terminal; Claude (no tty) gets clean output.
+  if [[ -t 2 ]]; then
+    while kill -0 "$pid" 2>/dev/null; do
+      printf '\r\033[Krmpg: %s' "$(mg sync list "$RMPG_SESSION" --template "$progress_tpl" 2>/dev/null)" >&2
+      sleep 0.5
+    done
+    printf '\r\033[K' >&2
+  fi
+  wait "$pid" ||
     { echo "rmpg: sync flush failed; refusing to run against stale code (see: rmpg status)" >&2; exit 3; }
 }
 

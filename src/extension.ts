@@ -194,7 +194,7 @@ async function connect() {
         `mkdir -p ${q(box.dir)} && { command -v tmux >/dev/null || { echo 'tmux missing on remote: apt-get install -y tmux' >&2; exit 3; }; }`,
       ]);
 
-      p.report({ message: 'creating sync session…' });
+      p.report({ message: 'creating sync session (first run installs the Mutagen agent on the remote)…' });
       // Fails when no previous session exists, which is the normal case.
       await run(mutagen(), ['sync', 'terminate', box.session]).catch(() => undefined);
       const ignores = [...DEFAULT_IGNORES, ...gitignore(dir), ...cfg().get<string[]>('extraIgnores', [])];
@@ -209,8 +209,7 @@ async function connect() {
       ]);
       saveBox(dir, box);
 
-      p.report({ message: 'initial sync…' });
-      await run(mutagen(), ['sync', 'flush', box.session]);
+      await flushWithProgress(p, box.session, 'initial sync');
     },
   );
 
@@ -241,7 +240,10 @@ async function showStatus() {
 async function disconnect() {
   const box = requireBox();
   try {
-    await run(mutagen(), ['sync', 'flush', box.session]);
+    await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: 'rm-pg' },
+      p => flushWithProgress(p, box.session, 'final sync'),
+    );
   } catch (e) {
     const go = await vscode.window.showWarningMessage(
       `Final sync failed: ${errMsg(e)}\nDisconnect anyway? Remote changes not yet synced will NOT reach this machine.`,
@@ -257,16 +259,71 @@ async function disconnect() {
   vscode.window.showInformationMessage('rm-pg: disconnected. Files on the box were left in place.');
 }
 
+// One session from `mutagen sync list` JSON (field names: pkg/api/models/synchronization).
+async function snapshot(session: string) {
+  const [s] = JSON.parse(await run(mutagen(), ['sync', 'list', session, '--template', '{{json .}}'], true));
+  if (!s) throw new Error(`mutagen has no session ${session}`);
+  return s;
+}
+
+const mb = (n = 0) => `${(n / 1e6).toFixed(1)} MB`;
+
+// Phase + progress in words. Mutagen only knows byte sizes per file, so % is by file count.
+// staging-beta = files being received by the remote (upload); staging-alpha = by this Mac.
+function describe(s: any): { text: string; file?: string } {
+  const stage = (verb: string, p: any) =>
+    p?.expectedFiles
+      ? {
+          text: `${verb} ${p.receivedFiles}/${p.expectedFiles} files (${Math.floor((100 * p.receivedFiles) / p.expectedFiles)}%) · ${mb(p.totalReceivedSize)}`,
+          file: p.path,
+        }
+      : { text: `${verb}…` };
+  switch (s.status) {
+    case 'watching': return { text: 'in sync' };
+    case 'connecting-alpha':
+    case 'connecting-beta': return { text: 'connecting…' };
+    case 'scanning': return { text: 'scanning files…' };
+    case 'staging-beta': return stage('uploading', s.beta?.stagingProgress);
+    case 'staging-alpha': return stage('downloading', s.alpha?.stagingProgress);
+    case 'reconciling':
+    case 'transitioning':
+    case 'saving': return { text: 'applying changes…' };
+    default: return { text: s.status };
+  }
+}
+
+// Flush, mirroring live sync progress into the notification until it completes.
+async function flushWithProgress(p: vscode.Progress<{ message?: string }>, session: string, label: string) {
+  p.report({ message: `${label}…` });
+  let logged = false;
+  const t = setInterval(async () => {
+    try {
+      const d = describe(await snapshot(session));
+      p.report({ message: `${label}: ${d.text}${d.file ? ` · ${d.file}` : ''}` });
+    } catch (e) {
+      // The flush itself surfaces real failures; note why progress is missing once.
+      if (!logged) out.appendLine(`progress unavailable: ${errMsg(e)}`);
+      logged = true;
+    }
+  }, 500);
+  try {
+    await run(mutagen(), ['sync', 'flush', session]);
+  } finally {
+    clearInterval(t);
+  }
+}
+
 function startPolling(box: Box) {
   stopPolling();
   const tick = async () => {
     try {
-      const [s] = JSON.parse(await run(mutagen(), ['sync', 'list', box.session, '--template', '{{json .}}'], true));
-      if (!s) throw new Error(`mutagen has no session ${box.session}`);
+      const s = await snapshot(box.session);
+      const d = describe(s);
       const conflicts = s.conflicts?.length ?? 0;
       const bad = Boolean(s.lastError) || conflicts > 0;
-      bar.text = `$(${bad ? 'warning' : 'sync'}) rm-pg: ${s.status}${conflicts ? ` · ${conflicts} conflicts` : ''}`;
-      bar.tooltip = s.lastError || `${dest(box)}:${box.port} ⇄ ${box.dir}`;
+      const icon = bad ? 'warning' : s.status === 'watching' ? 'check' : 'sync~spin';
+      bar.text = `$(${icon}) rm-pg: ${d.text}${conflicts ? ` · ${conflicts} conflicts` : ''}`;
+      bar.tooltip = s.lastError || [d.file, `${dest(box)}:${box.port} ⇄ ${box.dir}`].filter(Boolean).join('\n');
       bar.backgroundColor = bad ? new vscode.ThemeColor('statusBarItem.errorBackground') : undefined;
     } catch (e) {
       bar.text = '$(error) rm-pg: sync down';
@@ -276,7 +333,7 @@ function startPolling(box: Box) {
     bar.show();
   };
   tick();
-  timer = setInterval(tick, 5000);
+  timer = setInterval(tick, 2000);
 }
 
 function stopPolling() {
