@@ -87,13 +87,15 @@ rmpg log                             # last 200 lines of newest bg job
 ```
 
 6. Done → **rm-pg: Disconnect** (final sync, stop; files on the remote are left alone). Then destroy the instance on Vast.
-7. New instance or different folder → **rm-pg: Connect** again (last folder + command prefilled). One sync per VS Code window: connecting a different folder stops the previous sync.
+7. New instance or different folder → **rm-pg: Connect** again: pick a folder, then a machine from the list (saved + last 4) or **New SSH command…**. One sync per VS Code window: connecting a different folder stops the previous sync.
 
 Connect writes `.rmpg.env` (host/port) into the synced folder; `rmpg` finds it from that folder or any subfolder. Add it to that folder's `.gitignore`.
 
 ## 5. Reference
 
 **Sidebar** (rm-pg icon in the activity bar): live status, file being transferred, local folder (click: reveal in Finder), remote (click: open tmux terminal), conflicts/errors. Title-bar buttons: Connect, Open Terminal, Show Sync Status, Disconnect.
+
+**Machines** (second sidebar section): the last 4 machines you connected to, plus any you saved with a name (kept until you forget them). Row buttons: ⏻ connect (asks for the folder, defaults to the one last synced with it), ✎ save with a name / rename (empty name = unsave), 🗑 forget. Stored per user in VS Code, shared by all windows; keyed by `user@host:port`, so a new Vast instance (new host/port) is a new machine.
 
 **Compute** (in the sidebar, refreshed every 5 s while it is open, over one reused ssh connection):
 per GPU utilization, VRAM, power, temperature, SM clock (`nvidia-smi`); CPU % of the container's quota and RAM vs its limit (cgroups — the box's `/proc` shows the whole shared host); **Jobs** = processes holding GPU memory, labelled training / inference from their command line (a guess; the command is shown). TFLOPS is shown as not measurable: achieved FLOPs need DCGM profiling counters, which Vast boxes don't expose, and GPU utilization is time-busy, not throughput.

@@ -28,6 +28,71 @@ let bar: vscode.StatusBarItem;
 let timer: NodeJS.Timeout | undefined;
 let extDir: string;
 let state: vscode.Memento;
+let global: vscode.Memento;
+
+// Machines view: the last RECENT_MAX machines connected to, plus the ones saved under a name (kept until forgotten).
+// Stored per user (globalState), so every window sees the same list. Keyed by user@host:port.
+interface Machine {
+  user: string;
+  host: string;
+  port: string;
+  forwards: string[];
+  name?: string; // set = saved
+  local?: string; // folder last synced with it
+  last: number; // ms, last connect
+}
+const MACHINES = 'rmpg.machines';
+const RECENT_MAX = 4;
+const machinesChanged = new vscode.EventEmitter<void>();
+let connectedKey: string | undefined;
+const machineKey = (m: Pick<Machine, 'user' | 'host' | 'port'>) => `${m.user}@${m.host}:${m.port}`;
+const sshCmd = (m: Pick<Machine, 'user' | 'host' | 'port' | 'forwards'>) =>
+  `ssh -p ${m.port} ${m.user}@${m.host}${m.forwards.map(f => ` -L ${f}`).join('')}`;
+// Saved by name, then recent newest first.
+const machines = (): Machine[] => {
+  const all = global.get<Machine[]>(MACHINES, []);
+  return [
+    ...all.filter(m => m.name).sort((a, b) => a.name!.localeCompare(b.name!)),
+    ...all.filter(m => !m.name).sort((a, b) => b.last - a.last),
+  ];
+};
+async function setMachines(all: Machine[]) {
+  const recent = all.filter(m => !m.name).sort((a, b) => b.last - a.last).slice(0, RECENT_MAX);
+  await global.update(MACHINES, [...all.filter(m => m.name), ...recent]);
+  machinesChanged.fire();
+}
+async function remember(b: Box) {
+  const key = machineKey(b);
+  const old = machines().find(m => machineKey(m) === key);
+  await setMachines([
+    { user: b.user, host: b.host, port: b.port, forwards: b.forwards, name: old?.name, local: b.local, last: Date.now() },
+    ...machines().filter(m => machineKey(m) !== key),
+  ]);
+}
+function setConnected(key: string | undefined) {
+  connectedKey = key;
+  machinesChanged.fire();
+}
+const ago = (ms: number) => {
+  const m = Math.round((Date.now() - ms) / 60000);
+  return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 48 * 60 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`;
+};
+const machineTree: vscode.TreeDataProvider<Machine> = {
+  onDidChangeTreeData: machinesChanged.event,
+  getChildren: m => (m ? [] : machines()),
+  getTreeItem: m => {
+    const key = machineKey(m);
+    const on = key === connectedKey;
+    const item = new vscode.TreeItem(m.name ?? key, vscode.TreeItemCollapsibleState.None);
+    item.id = key;
+    item.description = [m.name ? key : '', on ? 'connected' : ago(m.last)].filter(Boolean).join(' · ');
+    item.iconPath = new vscode.ThemeIcon(on ? 'vm-active' : m.name ? 'star-full' : 'history');
+    item.tooltip = [sshCmd(m), m.local && `last folder: ${m.local}`, `last connected: ${new Date(m.last).toLocaleString()}`]
+      .filter(Boolean).join('\n');
+    item.contextValue = m.name ? 'machine.saved' : 'machine.recent';
+    return item;
+  },
+};
 
 // Sidebar: a flat list of rows rebuilt on every poll; empty list shows the welcome/Connect view.
 interface Row {
@@ -95,6 +160,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     }
   }
   state = ctx.workspaceState;
+  global = ctx.globalState;
   view = vscode.window.createTreeView('rmpg.view', { treeDataProvider: tree });
   // Opening the panel re-checks for a connection made elsewhere (another window, the CLI, an older version).
   view.onDidChangeVisibility(e => e.visible && !timer && adopt());
@@ -106,8 +172,13 @@ export function activate(ctx: vscode.ExtensionContext) {
     bar,
     rowsChanged,
     view,
+    machinesChanged,
+    vscode.window.createTreeView('rmpg.machines', { treeDataProvider: machineTree }),
     { dispose: stopPolling },
-    command('rmpg.connect', connect),
+    command('rmpg.connect', () => connect()),
+    command('rmpg.connectMachine', (m?: Machine) => connect(m ?? requireMachine())),
+    command('rmpg.nameMachine', (m?: Machine) => nameMachine(m ?? requireMachine())),
+    command('rmpg.forgetMachine', (m?: Machine) => forgetMachine(m ?? requireMachine())),
     command('rmpg.terminal', async () => openTerminal(requireBox())),
     command('rmpg.status', showStatus),
     command('rmpg.disconnect', disconnect),
@@ -129,8 +200,8 @@ export function deactivate() {
 }
 
 // Every failure gets a popup + the full log; nothing fails silently.
-function command(id: string, fn: () => Promise<unknown>) {
-  return vscode.commands.registerCommand(id, () => fn().catch(fail));
+function command(id: string, fn: (...args: any[]) => Promise<unknown>) {
+  return vscode.commands.registerCommand(id, (...args: any[]) => fn(...args).catch(fail));
 }
 
 function fail(e: unknown) {
@@ -316,24 +387,69 @@ function survey(dir: string, ignored: (rel: string) => boolean) {
 
 const list = (xs: string[]) => xs.slice(0, 8).join(', ') + (xs.length > 8 ? ` …+${xs.length - 8} more` : '');
 
-async function connect() {
+// Machines-view buttons always pass the row; the palette has none of these commands (package.json).
+function requireMachine(): Machine {
+  throw new Error('pick a machine in the rm-pg Machines view');
+}
+
+async function nameMachine(m: Machine) {
+  const name = await vscode.window.showInputBox({
+    prompt: `Name for ${machineKey(m)} (empty = unsave, it becomes a recent machine)`,
+    value: m.name ?? '',
+    ignoreFocusOut: true,
+  });
+  if (name === undefined) return;
+  const key = machineKey(m);
+  const taken = machines().find(o => o.name === name.trim() && machineKey(o) !== key);
+  if (name.trim() && taken) throw new Error(`"${name.trim()}" is already ${machineKey(taken)}`);
+  await setMachines(machines().map(o => (machineKey(o) === key ? { ...o, name: name.trim() || undefined } : o)));
+}
+
+async function forgetMachine(m: Machine) {
+  await setMachines(machines().filter(o => machineKey(o) !== machineKey(m)));
+}
+
+// Saved and recent machines first; "New SSH command…" (or none stored yet) asks for one.
+async function pickSsh(prev: Box | undefined): Promise<string | undefined> {
+  const ms = machines();
+  type Item = vscode.QuickPickItem & { m?: Machine };
+  const items: Item[] = [
+    ...ms.map(m => ({
+      label: `$(${m.name ? 'star-full' : 'history'}) ${m.name ?? machineKey(m)}`,
+      description: [m.name ? machineKey(m) : '', ago(m.last)].filter(Boolean).join(' · '),
+      detail: sshCmd(m),
+      m,
+    })),
+    { label: '$(add) New SSH command…' },
+  ];
+  const pick = ms.length
+    ? await vscode.window.showQuickPick(items, { title: 'rm-pg: machine', placeHolder: 'Pick a machine', ignoreFocusOut: true })
+    : items[items.length - 1];
+  if (!pick) return undefined;
+  if (pick.m) return sshCmd(pick.m);
+  return vscode.window.showInputBox({
+    prompt: 'Paste the SSH command (e.g. from the Vast instance card)',
+    placeHolder: 'ssh -p 41234 root@1.2.3.4 -L 8080:localhost:8080',
+    value: prev && sshCmd(prev),
+    ignoreFocusOut: true,
+  });
+}
+
+async function connect(machine?: Machine) {
   const prev = loadBox();
   const picked = await vscode.window.showOpenDialog({
     canSelectFolders: true,
     canSelectFiles: false,
     canSelectMany: false,
-    defaultUri: prev ? vscode.Uri.file(prev.local) : vscode.workspace.workspaceFolders?.[0]?.uri,
+    defaultUri: machine?.local
+      ? vscode.Uri.file(machine.local)
+      : prev ? vscode.Uri.file(prev.local) : vscode.workspace.workspaceFolders?.[0]?.uri,
     openLabel: 'Sync this folder',
     title: 'rm-pg: folder to sync with the remote',
   });
   if (!picked?.length) return;
   const dir = picked[0].fsPath;
-  const input = await vscode.window.showInputBox({
-    prompt: 'Paste the SSH command (e.g. from the Vast instance card)',
-    placeHolder: 'ssh -p 41234 root@1.2.3.4 -L 8080:localhost:8080',
-    value: prev && `ssh -p ${prev.port} ${dest(prev)}${prev.forwards.map(f => ` -L ${f}`).join('')}`,
-    ignoreFocusOut: true,
-  });
+  const input = machine ? sshCmd(machine) : await pickSsh(prev);
   if (!input) return;
   const name = path.basename(dir).replace(/[^A-Za-z0-9-]/g, '-');
   const box: Box = {
@@ -385,6 +501,7 @@ async function connect() {
         `${box.user}@${box.host}:${box.port}:${box.dir}`,
       ]);
       await saveBox(box);
+      await remember(box);
       // The session exists from here on: show it even if the initial sync below fails.
       startPolling(box);
 
@@ -434,6 +551,7 @@ async function disconnect() {
   fs.rmSync(path.join(box.local, ENV_FILE), { force: true });
   await state.update('rmpg.local', undefined);
   stopPolling();
+  setConnected(undefined);
   bar.hide();
   setRows([]);
   vscode.window.showInformationMessage('rm-pg: disconnected. Files on the box were left in place.');
@@ -495,6 +613,7 @@ async function flushWithProgress(p: vscode.Progress<{ message?: string }>, sessi
 
 function startPolling(box: Box) {
   stopPolling();
+  setConnected(machineKey(box));
   const tick = async () => {
     try {
       const s = await snapshot(box.session);

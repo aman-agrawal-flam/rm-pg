@@ -18,7 +18,10 @@
       { "command": "rmpg.connect", "title": "rm-pg: Connect", "icon": "$(plug)" },
       { "command": "rmpg.terminal", "title": "rm-pg: Open Terminal", "icon": "$(terminal)" },
       { "command": "rmpg.status", "title": "rm-pg: Show Sync Status", "icon": "$(output)" },
-      { "command": "rmpg.disconnect", "title": "rm-pg: Disconnect", "icon": "$(debug-disconnect)" }
+      { "command": "rmpg.disconnect", "title": "rm-pg: Disconnect", "icon": "$(debug-disconnect)" },
+      { "command": "rmpg.connectMachine", "title": "rm-pg: Connect to This Machine", "icon": "$(plug)" },
+      { "command": "rmpg.nameMachine", "title": "rm-pg: Save / Rename Machine…", "icon": "$(edit)" },
+      { "command": "rmpg.forgetMachine", "title": "rm-pg: Forget Machine", "icon": "$(trash)" }
     ],
     "viewsContainers": {
       "activitybar": [
@@ -27,13 +30,18 @@
     },
     "views": {
       "rmpg": [
-        { "id": "rmpg.view", "name": "Remote" }
+        { "id": "rmpg.view", "name": "Remote" },
+        { "id": "rmpg.machines", "name": "Machines" }
       ]
     },
     "viewsWelcome": [
       {
         "view": "rmpg.view",
         "contents": "Not connected.\n[Connect](command:rmpg.connect)\nPick a folder to sync, then paste the SSH command from your Vast instance."
+      },
+      {
+        "view": "rmpg.machines",
+        "contents": "No machines yet. The last 4 you connect to show up here; save one with a name to keep it."
       }
     ],
     "menus": {
@@ -42,6 +50,16 @@
         { "command": "rmpg.terminal", "when": "view == rmpg.view && rmpg.connected", "group": "navigation@2" },
         { "command": "rmpg.status", "when": "view == rmpg.view && rmpg.connected", "group": "navigation@3" },
         { "command": "rmpg.disconnect", "when": "view == rmpg.view && rmpg.connected", "group": "navigation@4" }
+      ],
+      "view/item/context": [
+        { "command": "rmpg.connectMachine", "when": "view == rmpg.machines && viewItem =~ /^machine/", "group": "inline@1" },
+        { "command": "rmpg.nameMachine", "when": "view == rmpg.machines && viewItem =~ /^machine/", "group": "inline@2" },
+        { "command": "rmpg.forgetMachine", "when": "view == rmpg.machines && viewItem =~ /^machine/", "group": "inline@3" }
+      ],
+      "commandPalette": [
+        { "command": "rmpg.connectMachine", "when": "false" },
+        { "command": "rmpg.nameMachine", "when": "false" },
+        { "command": "rmpg.forgetMachine", "when": "false" }
       ]
     },
     "configuration": {
