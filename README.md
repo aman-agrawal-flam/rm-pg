@@ -126,9 +126,12 @@ per GPU utilization, VRAM, power, temperature, SM clock (`nvidia-smi`); CPU % of
 |---|---|---|
 | `rmpg.remoteRoot` | `/workspace` | Project syncs to `<remoteRoot>/<folder>` |
 | `rmpg.extraIgnores` | `[]` | Extra never-sync patterns (gitignore-like) |
+| `rmpg.outputs` | `[]` | Output folders, relative to the synced folder (e.g. `["JAX2/outputs"]`): box → Mac only, see below |
 | `rmpg.mutagenPath` | empty | Empty = `third-party/mutagen/build/mutagen`. CLI equivalent: `RMPG_MUTAGEN` env var |
 
-**Never synced**: `.git`, `.venv`, `venv`, `node_modules`, `__pycache__`, `.claude`, `.rmpg.env`, secrets (`.env*`, `*.pem`, `*.key`, `*env.sh`, `id_rsa*`, `id_ed25519*`, `rclone*.conf`), everything in the project's root `.gitignore`, `rmpg.extraIgnores`.
+**Outputs**: write run results (videos, renders) into a folder listed in `rmpg.outputs`. Each gets its own one-way-safe Mutagen session from the box to the Mac, and the main two-way sync skips it. Files show up on the Mac as they are written, everything in them syncs (the `.gitignore` is not applied, so `*.mp4` comes too), and nothing on the Mac is ever sent back. Why: the main sync lets the Mac win conflicts, so a copy taken while the box was still writing (half an mp4) could overwrite the finished file on the box. Deleting a file on the box deletes the Mac's copy too, unless it was changed on the Mac: a file edited on the Mac stays as edited (shown as a conflict), and files only on the Mac are never touched. The folders are created on both sides on Connect; `rmpg sync` and `rmpg status` include them.
+
+**Never synced**: `.git`, `.venv`, `venv`, `node_modules`, `__pycache__`, `.claude`, `.rmpg.env`, secrets (`.env*`, `*.pem`, `*.key`, `*env.sh`, `id_rsa*`, `id_ed25519*`, `rclone*.conf`), everything in the project's root `.gitignore`, `rmpg.extraIgnores`. `rmpg.outputs` folders sync one way only (box → Mac).
 
 ## 6. Know before using
 

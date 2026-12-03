@@ -343,6 +343,32 @@ function gitignore(dir: string): string[] {
     .filter(l => l && !l.startsWith('#'));
 }
 
+// rmpg.outputs: folders (relative to the synced folder) that sync remote -> this Mac only, each in its own
+// one-way-safe session; the main two-way session ignores them. In two-way-resolved this Mac wins conflicts, so
+// a copy taken while the box was still writing (a half-written mp4) could overwrite the finished file there.
+function outputs(): string[] {
+  return cfg().get<string[]>('outputs', []).map(o => o.trim().replace(/^\/+|\/+$/g, '')).filter(Boolean).map(o => {
+    if (o.split('/').includes('..')) throw new Error(`rmpg.outputs: "${o}" leaves the synced folder`);
+    return o;
+  });
+}
+const outLabel = (box: Box) => `rmpg-out=${box.session}`;
+const outName = (box: Box, o: string) => `${box.session}-out-${o.replace(/[^A-Za-z0-9-]/g, '-')}`;
+
+// The output sessions of ``box`` (mutagen sync list JSON), [] when there are none.
+async function outSessions(box: Box): Promise<any[]> {
+  const raw = (await run(mutagen(), ['sync', 'list', '--label-selector', outLabel(box), '--template', '{{json .}}'], true)).trim();
+  return (raw && JSON.parse(raw)) || [];
+}
+
+async function flushOutputs(box: Box) {
+  if ((await outSessions(box)).length) await run(mutagen(), ['sync', 'flush', '--label-selector', outLabel(box)]);
+}
+
+async function terminateOutputs(box: Box) {
+  if ((await outSessions(box)).length) await run(mutagen(), ['sync', 'terminate', '--label-selector', outLabel(box)]);
+}
+
 // Rough gitignore matcher for the pre-sync summary only; Mutagen does the real matching.
 function matcher(patterns: string[]) {
   const res = patterns
@@ -460,10 +486,15 @@ async function connect(machine?: Machine) {
   };
 
   // Last look before anything leaves this machine.
-  const ignores = [...DEFAULT_IGNORES, ...gitignore(dir), ...cfg().get<string[]>('extraIgnores', [])];
+  const outs = outputs();
+  const ignores = [
+    ...DEFAULT_IGNORES, ...gitignore(dir), ...cfg().get<string[]>('extraIgnores', []),
+    ...outs.map(o => `/${o}`), // their own one-way sessions
+  ];
   const sv = survey(dir, matcher(ignores));
   const detail = [
     `${dir}\n→ ${box.host}:${box.dir}`,
+    outs.length ? `Outputs (box → this Mac only): ${outs.join(', ')}` : '',
     `≈ ${sv.files} files, ${size(sv.bytes)}`,
     sv.kept.length ? `Kept local (secret-looking): ${list(sv.kept)}` : '',
     sv.leaking.length
@@ -479,16 +510,18 @@ async function connect(machine?: Machine) {
       p.report({ message: 'checking ssh…' });
       await run('ssh', [
         ...sshOpts(box), '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', dest(box),
-        `mkdir -p ${q(box.dir)} && { command -v tmux >/dev/null || { echo 'tmux missing on remote: apt-get install -y tmux' >&2; exit 3; }; }`,
+        `mkdir -p ${[box.dir, ...outs.map(o => `${box.dir}/${o}`)].map(q).join(' ')} && { command -v tmux >/dev/null || { echo 'tmux missing on remote: apt-get install -y tmux' >&2; exit 3; }; }`,
       ]);
 
       p.report({ message: 'creating sync session (first run installs the Mutagen agent on the remote)…' });
       // Fails when no previous session exists, which is the normal case.
       await run(mutagen(), ['sync', 'terminate', box.session]).catch(() => undefined);
+      await terminateOutputs(box);
       // One sync per window: switching folders stops the old one (its files stay on both sides).
       if (prev && prev.session !== box.session) {
         await run(mutagen(), ['sync', 'terminate', prev.session])
           .catch(e => out.appendLine(`old session ${prev.session} already gone: ${errMsg(e)}`));
+        await terminateOutputs(prev);
         fs.rmSync(path.join(prev.local, ENV_FILE), { force: true });
       }
       await run(mutagen(), [
@@ -500,12 +533,28 @@ async function connect(machine?: Machine) {
         dir,
         `${box.user}@${box.host}:${box.port}:${box.dir}`,
       ]);
+      // Outputs: alpha = the box, beta = this Mac. one-way-safe never sends anything to the box and never
+      // deletes or overwrites a file changed on this Mac (that shows as a conflict instead).
+      for (const o of outs) {
+        fs.mkdirSync(path.join(dir, o), { recursive: true });
+        await run(mutagen(), [
+          'sync', 'create',
+          '--name', outName(box, o),
+          '--label', outLabel(box),
+          '--mode', 'one-way-safe',
+          '--ignore-vcs',
+          '--ignore=.DS_Store',
+          `${box.user}@${box.host}:${box.port}:${box.dir}/${o}`,
+          path.join(dir, o),
+        ]);
+      }
       await saveBox(box);
       await remember(box);
       // The session exists from here on: show it even if the initial sync below fails.
       startPolling(box);
 
       await flushWithProgress(p, box.session, 'initial sync');
+      await flushOutputs(box);
     },
   );
 
@@ -529,6 +578,9 @@ function openTerminal(box: Box) {
 async function showStatus() {
   const box = requireBox();
   out.appendLine(await run(mutagen(), ['sync', 'list', '--long', box.session]));
+  if ((await outSessions(box)).length) {
+    out.appendLine(await run(mutagen(), ['sync', 'list', '--long', '--label-selector', outLabel(box)]));
+  }
   out.show();
 }
 
@@ -537,7 +589,11 @@ async function disconnect() {
   try {
     await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: 'rm-pg' },
-      p => flushWithProgress(p, box.session, 'final sync'),
+      async p => {
+        await flushWithProgress(p, box.session, 'final sync');
+        p.report({ message: 'final sync: outputs…' });
+        await flushOutputs(box);
+      },
     );
   } catch (e) {
     const go = await vscode.window.showWarningMessage(
@@ -548,6 +604,7 @@ async function disconnect() {
     if (go !== 'Disconnect') return;
   }
   await run(mutagen(), ['sync', 'terminate', box.session]);
+  await terminateOutputs(box);
   fs.rmSync(path.join(box.local, ENV_FILE), { force: true });
   await state.update('rmpg.local', undefined);
   stopPolling();
@@ -566,16 +623,33 @@ async function snapshot(session: string) {
 
 const size = (n = 0) => (n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : `${(n / 1e6).toFixed(1)} MB`);
 
+// Transfer speed from totalReceivedSize deltas over the last few seconds (sidebar polls every 2 s, flush every 0.5 s).
+// Counts reconstructed file bytes, so rsync-reused blocks count too; for new files it is ~wire speed (pre-compression).
+const RATE_WINDOW_MS = 4000;
+let rateSamples: { t: number; bytes: number; key: string }[] = [];
+function rate(key: string, bytes: number): number | undefined {
+  const now = Date.now();
+  const last = rateSamples[rateSamples.length - 1];
+  // New staging pass (other direction or counter restarted): start over.
+  if (last && (last.key !== key || bytes < last.bytes || now - last.t > RATE_WINDOW_MS)) rateSamples = [];
+  rateSamples.push({ t: now, bytes, key });
+  while (rateSamples.length > 2 && now - rateSamples[0].t > RATE_WINDOW_MS) rateSamples.shift();
+  const first = rateSamples[0];
+  return now - first.t >= 400 ? ((bytes - first.bytes) * 1000) / (now - first.t) : undefined;
+}
+const speed = (bps: number) => `${(bps / 1e6).toFixed(1)} MB/s (${((bps * 8) / 1e6).toFixed(0)} Mbps)`;
+
 // Phase + progress in words. Mutagen only knows byte sizes per file, so % is by file count.
 // staging-beta = files being received by the remote (upload); staging-alpha = by this Mac.
 function describe(s: any): { text: string; file?: string } {
-  const stage = (verb: string, p: any) =>
-    p?.expectedFiles
-      ? {
-          text: `${verb} ${p.receivedFiles}/${p.expectedFiles} files (${Math.floor((100 * p.receivedFiles) / p.expectedFiles)}%) · ${size(p.totalReceivedSize)}`,
-          file: p.path,
-        }
-      : { text: `${verb}…` };
+  const stage = (verb: string, p: any) => {
+    if (!p?.expectedFiles) return { text: `${verb}…` };
+    const r = rate(`${s.identifier}/${verb}`, p.totalReceivedSize ?? 0);
+    return {
+      text: `${verb} ${p.receivedFiles}/${p.expectedFiles} files (${Math.floor((100 * p.receivedFiles) / p.expectedFiles)}%) · ${size(p.totalReceivedSize)}${r === undefined ? '' : ` · ${speed(r)}`}`,
+      file: p.path,
+    };
+  };
   switch (s.status) {
     case 'watching': return { text: 'in sync' };
     case 'connecting-alpha':
@@ -619,7 +693,9 @@ function startPolling(box: Box) {
       const s = await snapshot(box.session);
       const d = describe(s);
       const conflicts = s.conflicts?.length ?? 0;
-      const bad = Boolean(s.lastError) || conflicts > 0;
+      const outs = await outSessions(box);
+      const outBad = outs.some(o => o.lastError || o.conflicts?.length);
+      const bad = Boolean(s.lastError) || conflicts > 0 || outBad;
       const icon = bad ? 'warning' : s.status === 'watching' ? 'check' : 'sync~spin';
       bar.text = `$(${icon}) rm-pg: ${d.text}${conflicts ? ` · ${conflicts} conflicts` : ''}`;
       bar.tooltip = s.lastError || [d.file, `${dest(box)}:${box.port} ⇄ ${box.dir}`].filter(Boolean).join('\n');
@@ -628,6 +704,17 @@ function startPolling(box: Box) {
       setRows([
         { label: d.text, icon, description: s.status, command: status },
         ...(d.file ? [{ label: d.file, icon: 'file', description: 'transferring' }] : []),
+        ...outs.map(o => {
+          const od = describe(o);
+          od.text = od.text.replace(/^uploading/, 'downloading'); // beta is this Mac here, not the box
+          const err = o.lastError || (o.conflicts?.length ? `${o.conflicts.length} conflicts (this Mac's copy kept)` : '');
+          return {
+            label: `↓ ${String(o.name).replace(`${box.session}-out-`, '')}: ${err || od.text}`,
+            icon: err ? 'warning' : 'cloud-download',
+            description: 'box → Mac only',
+            command: status,
+          };
+        }),
         ...placeRows(box),
         ...(conflicts ? [{ label: `${conflicts} conflicts`, icon: 'warning', description: 'your Mac wins', command: status }] : []),
         ...(s.lastError ? [{ label: s.lastError, icon: 'error', command: status }] : []),

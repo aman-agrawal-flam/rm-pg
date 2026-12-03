@@ -74,7 +74,20 @@ case $sub in
     "${ssh_[@]}" "$dest" "f=\$(ls -t /tmp/rmpg/${1:-*}.log 2>/dev/null | head -n1); [ -n \"\$f\" ] || { echo 'rmpg: no bg logs' >&2; exit 1; }; tail -n 200 \"\$f\""
     ;;
   sh) exec "${ssh_[@]}" -t "$dest" "tmux new -A -s $RMPG_SESSION -c $(printf %q "$dir")" ;;
-  sync) flush && echo "in sync" ;;
-  status) mg sync list --long "$RMPG_SESSION" ;;
+  sync)
+    flush
+    # rmpg.outputs sessions (box -> Mac only), when there are any
+    if [[ $(mg sync list --label-selector "rmpg-out=$RMPG_SESSION" --template '{{len .}}') != 0 ]]; then
+      mg sync flush --label-selector "rmpg-out=$RMPG_SESSION" >/dev/null ||
+        { echo "rmpg: outputs flush failed (see: rmpg status)" >&2; exit 3; }
+    fi
+    echo "in sync"
+    ;;
+  status)
+    mg sync list --long "$RMPG_SESSION"
+    if [[ $(mg sync list --label-selector "rmpg-out=$RMPG_SESSION" --template '{{len .}}') != 0 ]]; then
+      mg sync list --long --label-selector "rmpg-out=$RMPG_SESSION"
+    fi
+    ;;
   *) usage >&2; exit 2 ;;
 esac

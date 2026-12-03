@@ -76,6 +76,12 @@
           "default": [],
           "description": "Extra Mutagen ignore patterns (gitignore-like). Applied on next Connect."
         },
+        "rmpg.outputs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Folders (relative to the synced folder, e.g. \"JAX2/outputs\") that sync box -> this Mac only, in their own one-way-safe session: run outputs land here as they are written, and nothing on this Mac is sent back (box deletions do reach the Mac, unless the file was changed here). Not gitignore-filtered (mp4s sync). Applied on next Connect."
+        },
         "rmpg.mutagenPath": {
           "type": "string",
           "default": "",
