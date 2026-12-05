@@ -19,6 +19,8 @@
       { "command": "rmpg.terminal", "title": "rm-pg: Open Terminal", "icon": "$(terminal)" },
       { "command": "rmpg.status", "title": "rm-pg: Show Sync Status", "icon": "$(output)" },
       { "command": "rmpg.disconnect", "title": "rm-pg: Disconnect", "icon": "$(debug-disconnect)" },
+      { "command": "rmpg.syncNow", "title": "rm-pg: Sync Now", "icon": "$(sync)" },
+      { "command": "rmpg.follow", "title": "rm-pg: Follow Current Checkout", "icon": "$(git-branch)" },
       { "command": "rmpg.connectMachine", "title": "rm-pg: Connect to This Machine", "icon": "$(plug)" },
       { "command": "rmpg.nameMachine", "title": "rm-pg: Save / Rename Machine…", "icon": "$(edit)" },
       { "command": "rmpg.forgetMachine", "title": "rm-pg: Forget Machine", "icon": "$(trash)" }
@@ -52,6 +54,11 @@
         { "command": "rmpg.disconnect", "when": "view == rmpg.view && rmpg.connected", "group": "navigation@4" }
       ],
       "view/item/context": [
+        { "command": "rmpg.terminal", "when": "view == rmpg.view && viewItem =~ /^conn\\./", "group": "inline@1" },
+        { "command": "rmpg.syncNow", "when": "view == rmpg.view && viewItem == conn.demand", "group": "inline@2" },
+        { "command": "rmpg.follow", "when": "view == rmpg.view && viewItem == conn.branch", "group": "inline@2" },
+        { "command": "rmpg.status", "when": "view == rmpg.view && viewItem =~ /^conn\\./", "group": "inline@3" },
+        { "command": "rmpg.disconnect", "when": "view == rmpg.view && viewItem =~ /^conn\\./", "group": "inline@4" },
         { "command": "rmpg.connectMachine", "when": "view == rmpg.machines && viewItem =~ /^machine/", "group": "inline@1" },
         { "command": "rmpg.nameMachine", "when": "view == rmpg.machines && viewItem =~ /^machine/", "group": "inline@2" },
         { "command": "rmpg.forgetMachine", "when": "view == rmpg.machines && viewItem =~ /^machine/", "group": "inline@3" }
@@ -80,7 +87,7 @@
           "type": "array",
           "items": { "type": "string" },
           "default": [],
-          "description": "Folders (relative to the synced folder, e.g. \"JAX2/outputs\") that sync box -> this Mac only, in their own one-way-safe session: run outputs land here as they are written, and nothing on this Mac is sent back (box deletions do reach the Mac, unless the file was changed here). Not gitignore-filtered (mp4s sync). Applied on next Connect."
+          "description": "Folders (relative to the synced folder, e.g. \"JAX2/outputs\") that sync box -> this Mac only, in their own one-way-safe session: run outputs land here as they are written, and nothing on this Mac is sent back (box deletions do reach the Mac, unless the file was changed here). Not gitignore-filtered (mp4s sync). Connect asks whether they land per machine (<folder>/<machine name>/) or shared. Applied on next Connect."
         },
         "rmpg.mutagenPath": {
           "type": "string",

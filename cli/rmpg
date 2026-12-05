@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# rmpg: run things on the remote machine bound to this project by the rm-pg extension.
+# rmpg: run things on a remote machine connected to this folder by the rm-pg extension.
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
-rmpg run CMD...   sync, run CMD on the remote in the matching dir; streams output, returns its exit code
-rmpg bg CMD...    sync, run CMD in a new tmux window (survives disconnects); prints its log name
-rmpg log [NAME]   last 200 lines of a bg log (default: newest)
-rmpg sh           attach the project's tmux session
-rmpg sync         block until local and remote are identical
-rmpg status       mutagen sync status
+rmpg [@NAME] run CMD...   sync, run CMD on the remote in the matching dir; streams output, returns its exit code
+rmpg [@NAME] bg CMD...    sync, run CMD in a new tmux window (survives disconnects); prints its log name
+rmpg [@NAME] log [LOG]    last 200 lines of a bg log (default: newest)
+rmpg [@NAME] sh           attach the connection's tmux session
+rmpg [@NAME] sync         block until local and remote are identical
+rmpg [@NAME] status       mutagen sync status
+rmpg ls                   machines connected to this folder
+@NAME picks the machine; needed only when the folder is connected to several.
 EOF
 }
 case ${1:-} in "" | help | -h | --help) usage; exit 0 ;; esac
@@ -22,13 +24,71 @@ mg() {
   "$mutagen" "$@"
 }
 
+# Connection files: <root>/.rmpg/<name>.env per machine, or the older single <root>/.rmpg.env.
+conn_files() {
+  local f
+  for f in "$1"/.rmpg/*.env "$1"/.rmpg.env; do
+    if [[ -f $f ]]; then echo "$f"; fi
+  done
+}
 root=$PWD
-until [[ -f $root/.rmpg.env ]]; do
-  [[ $root == / ]] && { echo "rmpg: no .rmpg.env in $PWD or parents; run 'rm-pg: Connect' in VS Code" >&2; exit 2; }
+until [[ -n $(conn_files "$root") ]]; do
+  [[ $root == / ]] && { echo "rmpg: no rm-pg connection in $PWD or parents; run 'rm-pg: Connect' in VS Code" >&2; exit 2; }
   root=$(dirname "$root")
 done
+envs=()
+while IFS= read -r f; do envs+=("$f"); done < <(conn_files "$root")
+
+# Name of a connection file; legacy files have no RMPG_MACHINE (the extension derives the same name).
+conn_name() (
+  unset RMPG_MACHINE
+  # shellcheck source=/dev/null
+  source "$1"
+  echo "${RMPG_MACHINE:-${RMPG_HOST//[^A-Za-z0-9]/-}-$RMPG_PORT}"
+)
+
+want=
+if [[ $1 == @* ]]; then
+  want=${1#@}
+  shift
+fi
+[[ $# -gt 0 ]] || { usage >&2; exit 2; }
+sub=$1
+shift
+
+if [[ $sub == ls ]]; then
+  for f in "${envs[@]}"; do
+    (
+      unset RMPG_FOLLOW RMPG_DIRECTION
+      # shellcheck source=/dev/null
+      source "$f"
+      printf '@%s\t%s@%s:%s\t%s · %s\n' "$(conn_name "$f")" "$RMPG_USER" "$RMPG_HOST" "$RMPG_PORT" "${RMPG_FOLLOW:-any}" "${RMPG_DIRECTION:-two-way}"
+    )
+  done
+  exit 0
+fi
+
+pick=
+names=
+for f in "${envs[@]}"; do
+  n=$(conn_name "$f")
+  names+=" @$n"
+  if [[ -n $want && $n == "$want" ]]; then pick=$f; fi
+done
+if [[ -z $want ]]; then
+  if [[ ${#envs[@]} -eq 1 ]]; then
+    pick=${envs[0]}
+  else
+    echo "rmpg: $root is connected to ${#envs[@]} machines; pick one: rmpg @NAME $sub ... (connected:$names)" >&2
+    exit 2
+  fi
+fi
+[[ -n $pick ]] || { echo "rmpg: no @$want connected to $root (connected:$names)" >&2; exit 2; }
+unset RMPG_MACHINE RMPG_FOLLOW
 # shellcheck source=/dev/null
-source "$root/.rmpg.env"
+source "$pick"
+RMPG_MACHINE=$(conn_name "$pick")
+RMPG_FOLLOW=${RMPG_FOLLOW:-any}
 
 dir=$RMPG_DIR${PWD#"$root"} # same subdirectory on the remote
 # run/bg set pipefail: "cmd | tee log" must report cmd's failure, not tee's success.
@@ -38,23 +98,71 @@ dest=$RMPG_USER@$RMPG_HOST
 # Go template over pkg/api/models/synchronization.Session: phase + file progress, no jq needed.
 progress_tpl='{{range .}}{{.Status.Description}}{{with .Beta.EndpointState}}{{with .StagingProgress}}: uploading {{.ReceivedFiles}}/{{.ExpectedFiles}} files{{end}}{{end}}{{with .Alpha.EndpointState}}{{with .StagingProgress}}: downloading {{.ReceivedFiles}}/{{.ExpectedFiles}} files{{end}}{{end}}{{end}}'
 
+gitdir() {
+  if [[ -d $1/.git ]]; then
+    echo "$1/.git"
+  elif [[ -f $1/.git ]]; then
+    local g
+    g=$(sed -n 's/^gitdir: //p' "$1/.git")
+    [[ $g == /* ]] || g=$1/$g
+    echo "$g"
+  else
+    return 1
+  fi
+}
+hname() { case $1 in "ref: refs/heads/"*) echo "${1#ref: refs/heads/}" ;; *) echo "detached ${1:0:12}" ;; esac; }
+
+# A connection that follows a checkout syncs only while this folder has exactly the recorded HEADs
+# (.rmpg/<name>.heads, enforced by the Mutagen fork's rmpg-gate). Refuse here rather than wait on a
+# flush that cannot complete or run the box's older code.
+gate() {
+  [[ $RMPG_FOLLOW == branch ]] || return 0
+  local heads=$root/.rmpg/$RMPG_MACHINE.heads bad= rel want g got
+  [[ -f $heads ]] || { echo "rmpg: $heads missing; reconnect @$RMPG_MACHINE" >&2; exit 3; }
+  while IFS=$'\t' read -r rel want || [[ -n ${rel:-} ]]; do
+    [[ -n $rel ]] || continue
+    if ! g=$(gitdir "$root/$rel"); then
+      bad+="  $rel: not a git repo"$'\n'
+    elif [[ -e $g/index.lock || -e $g/HEAD.lock ]]; then
+      bad+="  $rel: git operation in progress"$'\n'
+    else
+      got=$(<"$g/HEAD")
+      if [[ $got != "$want" ]]; then bad+="  $rel: on $(hname "$got"), @$RMPG_MACHINE follows $(hname "$want")"$'\n'; fi
+    fi
+  done <"$heads"
+  if [[ -n $bad ]]; then
+    printf 'rmpg: @%s is waiting; not running on stale code:\n%sswitch back, or "Follow Current Checkout" in the rm-pg sidebar\n' "$RMPG_MACHINE" "$bad" >&2
+    exit 3
+  fi
+}
+
 flush() {
+  gate
+  # On-demand connections stay paused except while a command syncs.
+  if [[ $RMPG_FOLLOW == demand ]]; then
+    mg sync resume "$RMPG_SESSION" >/dev/null
+    trap 'mg sync pause "$RMPG_SESSION" >/dev/null 2>&1; exit 130' INT TERM
+  fi
   mg sync flush "$RMPG_SESSION" >/dev/null &
-  local pid=$!
+  local pid=$! rc=0
   # Live progress line only for a human terminal; Claude (no tty) gets clean output.
   if [[ -t 2 ]]; then
     while kill -0 "$pid" 2>/dev/null; do
-      printf '\r\033[Krmpg: %s' "$(mg sync list "$RMPG_SESSION" --template "$progress_tpl" 2>/dev/null)" >&2
+      printf '\r\033[Krmpg @%s: %s' "$RMPG_MACHINE" "$(mg sync list "$RMPG_SESSION" --template "$progress_tpl" 2>/dev/null)" >&2
       sleep 0.5
     done
     printf '\r\033[K' >&2
   fi
-  wait "$pid" ||
-    { echo "rmpg: sync flush failed; refusing to run against stale code (see: rmpg status)" >&2; exit 3; }
+  wait "$pid" || rc=$?
+  if [[ $RMPG_FOLLOW == demand ]]; then
+    trap - INT TERM
+    mg sync pause "$RMPG_SESSION" >/dev/null ||
+      echo "rmpg: WARNING: could not pause on-demand @$RMPG_MACHINE; it syncs live until paused (rmpg @$RMPG_MACHINE status)" >&2
+  fi
+  [[ $rc -eq 0 ]] ||
+    { echo "rmpg: sync flush failed; refusing to run against stale code (see: rmpg @$RMPG_MACHINE status)" >&2; exit 3; }
 }
 
-sub=${1:-}
-shift || true
 case $sub in
   run)
     [[ $# -gt 0 ]] || { usage >&2; exit 2; }
@@ -68,7 +176,7 @@ case $sub in
     log=/tmp/rmpg/$name.log
     inner="set -o pipefail; cd $(printf %q "$dir") && { $*; } 2>&1 | tee $log; echo \"[rmpg exit \${PIPESTATUS[0]}]\" | tee -a $log; exec bash"
     "${ssh_[@]}" "$dest" "mkdir -p /tmp/rmpg && { tmux has-session -t $RMPG_SESSION 2>/dev/null || tmux new -d -s $RMPG_SESSION -c $(printf %q "$RMPG_DIR"); } && tmux new-window -d -t $RMPG_SESSION: -n $name $(printf %q "bash -lc $(printf %q "$inner")")"
-    echo "started tmux window $name; output: rmpg log $name"
+    echo "started tmux window $name on @$RMPG_MACHINE; output: rmpg @$RMPG_MACHINE log $name"
     ;;
   log)
     "${ssh_[@]}" "$dest" "f=\$(ls -t /tmp/rmpg/${1:-*}.log 2>/dev/null | head -n1); [ -n \"\$f\" ] || { echo 'rmpg: no bg logs' >&2; exit 1; }; tail -n 200 \"\$f\""
@@ -79,9 +187,9 @@ case $sub in
     # rmpg.outputs sessions (box -> Mac only), when there are any
     if [[ $(mg sync list --label-selector "rmpg-out=$RMPG_SESSION" --template '{{len .}}') != 0 ]]; then
       mg sync flush --label-selector "rmpg-out=$RMPG_SESSION" >/dev/null ||
-        { echo "rmpg: outputs flush failed (see: rmpg status)" >&2; exit 3; }
+        { echo "rmpg: outputs flush failed (see: rmpg @$RMPG_MACHINE status)" >&2; exit 3; }
     fi
-    echo "in sync"
+    echo "@$RMPG_MACHINE in sync"
     ;;
   status)
     mg sync list --long "$RMPG_SESSION"

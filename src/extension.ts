@@ -4,14 +4,26 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 
-const ENV_FILE = '.rmpg.env';
+// One folder can sync with several machines. Each connection keeps two files in <folder>/.rmpg/:
+// <machine>.env (settings, sourced by cli/rmpg) and, when it follows a checkout, <machine>.heads
+// (the git HEADs it syncs; read by the Mutagen fork's rmpg-gate, pkg/synchronization/rmpg_gate.go).
+const RMPG_DIR = '.rmpg';
+const LEGACY_ENV = '.rmpg.env'; // one-connection layout from before multi-machine; still read
 // Never synced: venvs/binaries differ by OS; .claude keeps Claude state on this machine; the rest are secrets.
 const DEFAULT_IGNORES = [
-  '.venv', 'venv', 'node_modules', '__pycache__', '.claude', ENV_FILE,
+  '.venv', 'venv', 'node_modules', '__pycache__', '.claude', RMPG_DIR, LEGACY_ENV,
   '.env*', '*.pem', '*.key', '*env.sh', 'id_rsa*', 'id_ed25519*', 'rclone*.conf',
 ];
 // Names that look like credentials; Connect lists them so nothing leaks unnoticed.
 const SECRET_RE = /^\.env|env\.sh$|\.(pem|key|p12|pfx)$|^id_(rsa|ed25519|ecdsa)|^rclone.*\.conf$|^(credentials|secrets?|tokens?)(\.|$)/i;
+// Connection name: `rmpg @name`, outputs/<name>/, part of the Mutagen session name (must start with a letter).
+const NAME_RE = /^[A-Za-z][A-Za-z0-9-]{0,39}$/;
+
+// branch = syncs only while the folder's git checkout is the recorded one; any = always;
+// demand = paused, syncs on `rmpg sync/run/bg` or Sync Now.
+type Follow = 'branch' | 'any' | 'demand';
+// two-way = this Mac wins conflicts; push = Mac -> box only (one-way-safe: box-made files are kept, never sent back).
+type Direction = 'two-way' | 'push';
 
 interface Box {
   user: string;
@@ -21,14 +33,20 @@ interface Box {
   local: string; // folder on this Mac, picked on Connect (any folder, not tied to the workspace)
   dir: string;
   session: string;
+  machine: string;
+  follow: Follow;
+  direction: Direction;
+  outputsPerMachine: boolean; // rmpg.outputs land in <output>/<machine>/ instead of <output>/
+  envFile: string;
 }
 
 let out: vscode.OutputChannel;
 let bar: vscode.StatusBarItem;
 let timer: NodeJS.Timeout | undefined;
 let extDir: string;
-let state: vscode.Memento;
 let global: vscode.Memento;
+
+class Cancelled extends Error {}
 
 // Machines view: the last RECENT_MAX machines connected to, plus the ones saved under a name (kept until forgotten).
 // Stored per user (globalState), so every window sees the same list. Keyed by user@host:port.
@@ -44,7 +62,7 @@ interface Machine {
 const MACHINES = 'rmpg.machines';
 const RECENT_MAX = 4;
 const machinesChanged = new vscode.EventEmitter<void>();
-let connectedKey: string | undefined;
+let connectedKeys = new Set<string>();
 const machineKey = (m: Pick<Machine, 'user' | 'host' | 'port'>) => `${m.user}@${m.host}:${m.port}`;
 const sshCmd = (m: Pick<Machine, 'user' | 'host' | 'port' | 'forwards'>) =>
   `ssh -p ${m.port} ${m.user}@${m.host}${m.forwards.map(f => ` -L ${f}`).join('')}`;
@@ -61,16 +79,20 @@ async function setMachines(all: Machine[]) {
   await global.update(MACHINES, [...all.filter(m => m.name), ...recent]);
   machinesChanged.fire();
 }
+// An unsaved machine gets saved under the connection name it was given.
 async function remember(b: Box) {
   const key = machineKey(b);
   const old = machines().find(m => machineKey(m) === key);
+  const name = old?.name ?? (machines().some(m => m.name === b.machine) ? undefined : b.machine);
   await setMachines([
-    { user: b.user, host: b.host, port: b.port, forwards: b.forwards, name: old?.name, local: b.local, last: Date.now() },
+    { user: b.user, host: b.host, port: b.port, forwards: b.forwards, name, local: b.local, last: Date.now() },
     ...machines().filter(m => machineKey(m) !== key),
   ]);
 }
-function setConnected(key: string | undefined) {
-  connectedKey = key;
+function setConnected(keys: string[]) {
+  const next = new Set(keys);
+  if ([...next].sort().join() === [...connectedKeys].sort().join()) return;
+  connectedKeys = next;
   machinesChanged.fire();
 }
 const ago = (ms: number) => {
@@ -82,7 +104,7 @@ const machineTree: vscode.TreeDataProvider<Machine> = {
   getChildren: m => (m ? [] : machines()),
   getTreeItem: m => {
     const key = machineKey(m);
-    const on = key === connectedKey;
+    const on = connectedKeys.has(key);
     const item = new vscode.TreeItem(m.name ?? key, vscode.TreeItemCollapsibleState.None);
     item.id = key;
     item.description = [m.name ? key : '', on ? 'connected' : ago(m.last)].filter(Boolean).join(' · ');
@@ -94,7 +116,7 @@ const machineTree: vscode.TreeDataProvider<Machine> = {
   },
 };
 
-// Sidebar: a flat list of rows rebuilt on every poll; empty list shows the welcome/Connect view.
+// Sidebar: one section per connection, rebuilt on every poll; empty list shows the welcome/Connect view.
 interface Row {
   label: string;
   description?: string;
@@ -102,12 +124,23 @@ interface Row {
   tooltip?: string;
   command?: vscode.Command;
   id?: string; // stable id keeps a section's expanded/collapsed state across refreshes
+  context?: string; // contextValue: inline buttons (package.json view/item/context)
+  session?: string; // connection rows: the Mutagen session, passed to per-connection commands
   children?: Row[];
+}
+interface Conn {
+  box: Box;
+  header: Row;
+  rows: Row[];
+  icon: string;
+  text: string; // full state, e.g. "in sync", "waiting: JAX2 on b, follows a"
+  short: string; // status-bar form
+  bad: boolean;
 }
 let view: vscode.TreeView<Row>;
 let rows: Row[] = [];
-let syncRows: Row[] = [];
-let computeRow: Row | undefined;
+let conns: Conn[] = [];
+let problems: Row[] = []; // sessions without settings, Mutagen down
 const rowsChanged = new vscode.EventEmitter<void>();
 const tree: vscode.TreeDataProvider<Row> = {
   onDidChangeTreeData: rowsChanged.event,
@@ -115,23 +148,26 @@ const tree: vscode.TreeDataProvider<Row> = {
   getTreeItem: r =>
     Object.assign(
       new vscode.TreeItem(r.label, r.children ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None),
-      { id: r.id, description: r.description, iconPath: new vscode.ThemeIcon(r.icon), tooltip: r.tooltip ?? r.description, command: r.command },
+      {
+        id: r.id, description: r.description, iconPath: new vscode.ThemeIcon(r.icon), tooltip: r.tooltip ?? r.description,
+        command: r.command, contextValue: r.context,
+      },
     ),
 };
 
 function render() {
-  rows = syncRows.length ? [...syncRows, ...(computeRow ? [computeRow] : [])] : [];
+  rows = [
+    ...problems,
+    ...conns.map(c => {
+      const st = stats.get(statKey(c.box));
+      return { ...c.header, children: [...c.rows, ...(st?.row ? [st.row] : [])] };
+    }),
+  ];
   rowsChanged.fire();
-  vscode.commands.executeCommand('setContext', 'rmpg.connected', rows.length > 0);
+  vscode.commands.executeCommand('setContext', 'rmpg.connected', conns.length > 0);
 }
 
-function setRows(next: Row[]) {
-  syncRows = next;
-  if (!next.length) computeRow = undefined;
-  render();
-}
-
-// Folder + remote rows shared by the healthy and the broken state.
+// Folder + remote rows of one connection.
 const placeRows = (box: Box): Row[] => [
   {
     label: path.basename(box.local),
@@ -145,7 +181,7 @@ const placeRows = (box: Box): Row[] => [
     description: box.dir,
     icon: 'remote',
     tooltip: `${dest(box)}:${box.port}:${box.dir}\nclick: open tmux terminal`,
-    command: { command: 'rmpg.terminal', title: 'Open Terminal' },
+    command: { command: 'rmpg.terminal', title: 'Open Terminal', arguments: [{ session: box.session }] },
   },
 ];
 
@@ -159,11 +195,9 @@ export function activate(ctx: vscode.ExtensionContext) {
       // not bundled (source checkout before mutagen is built): run() reports how to build it
     }
   }
-  state = ctx.workspaceState;
   global = ctx.globalState;
   view = vscode.window.createTreeView('rmpg.view', { treeDataProvider: tree });
-  // Opening the panel re-checks for a connection made elsewhere (another window, the CLI, an older version).
-  view.onDidChangeVisibility(e => e.visible && !timer && adopt());
+  view.onDidChangeVisibility(e => e.visible && tick());
   out = vscode.window.createOutputChannel('rm-pg');
   bar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   bar.command = 'rmpg.status';
@@ -179,20 +213,14 @@ export function activate(ctx: vscode.ExtensionContext) {
     command('rmpg.connectMachine', (m?: Machine) => connect(m ?? requireMachine())),
     command('rmpg.nameMachine', (m?: Machine) => nameMachine(m ?? requireMachine())),
     command('rmpg.forgetMachine', (m?: Machine) => forgetMachine(m ?? requireMachine())),
-    command('rmpg.terminal', async () => openTerminal(requireBox())),
-    command('rmpg.status', showStatus),
-    command('rmpg.disconnect', disconnect),
+    // Per-connection commands: inline buttons pass the row ({session}); title bar / palette ask when there are several.
+    command('rmpg.terminal', async (r?: Row) => openTerminal((await pickConn(r)).box)),
+    command('rmpg.status', async (r?: Row) => showStatus((await pickConn(r)).box)),
+    command('rmpg.disconnect', async (r?: Row) => disconnect((await pickConn(r)).box)),
+    command('rmpg.syncNow', async (r?: Row) => syncNow((await pickConn(r)).box)),
+    command('rmpg.follow', async (r?: Row) => followCurrent((await pickConn(r)).box)),
   );
-  try {
-    const box = loadBox();
-    if (box) startPolling(box);
-    else {
-      setRows([]);
-      adopt();
-    }
-  } catch (e) {
-    fail(e);
-  }
+  startPolling();
 }
 
 export function deactivate() {
@@ -201,7 +229,7 @@ export function deactivate() {
 
 // Every failure gets a popup + the full log; nothing fails silently.
 function command(id: string, fn: (...args: any[]) => Promise<unknown>) {
-  return vscode.commands.registerCommand(id, (...args: any[]) => fn(...args).catch(fail));
+  return vscode.commands.registerCommand(id, (...args: any[]) => fn(...args).catch(e => e instanceof Cancelled || fail(e)));
 }
 
 function fail(e: unknown) {
@@ -262,23 +290,32 @@ function parseSsh(input: string): Pick<Box, 'user' | 'host' | 'port' | 'forwards
   return { user, host, port, forwards };
 }
 
-// This window remembers which folder it synced; the folder's .rmpg.env holds the rest.
-// Fallback: a .rmpg.env in an open workspace folder (connected by an older version or another window).
-function loadBox(): Box | undefined {
-  const local =
-    state.get<string>('rmpg.local') ??
-    vscode.workspace.workspaceFolders?.map(f => f.uri.fsPath).find(p => fs.existsSync(path.join(p, ENV_FILE)));
-  if (!local) return undefined;
-  const file = path.join(local, ENV_FILE);
-  if (!fs.existsSync(file)) return undefined;
+// ---- Connection files
+
+const envPath = (local: string, machine: string) => path.join(local, RMPG_DIR, `${machine}.env`);
+const headsPath = (b: Box) => path.join(b.local, RMPG_DIR, `${b.machine}.heads`);
+// Name of a legacy connection (no RMPG_MACHINE); cli/rmpg derives the same.
+const legacyName = (host: string, port: string) => `${host.replace(/[^A-Za-z0-9]/g, '-')}-${port}`;
+
+function envFiles(local: string): string[] {
+  const d = path.join(local, RMPG_DIR);
+  const files = fs.existsSync(d) ? fs.readdirSync(d).filter(f => f.endsWith('.env')).map(f => path.join(d, f)) : [];
+  return fs.existsSync(path.join(local, LEGACY_ENV)) ? [...files, path.join(local, LEGACY_ENV)] : files;
+}
+
+function loadBox(local: string, file: string): Box {
   const v: Record<string, string> = {};
   for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
     const m = line.match(/^(\w+)='(.*)'$/);
     if (m) v[m[1]] = m[2].replace(/'\\''/g, "'");
   }
   for (const k of ['RMPG_USER', 'RMPG_HOST', 'RMPG_PORT', 'RMPG_DIR', 'RMPG_SESSION']) {
-    if (!v[k]) throw new Error(`${ENV_FILE} is missing ${k}; run "rm-pg: Connect" again`);
+    if (!v[k]) throw new Error(`${file} is missing ${k}; run "rm-pg: Connect" again`);
   }
+  const follow = (v.RMPG_FOLLOW || 'any') as Follow;
+  const direction = (v.RMPG_DIRECTION || 'two-way') as Direction;
+  if (!['branch', 'any', 'demand'].includes(follow)) throw new Error(`${file}: bad RMPG_FOLLOW ${follow}`);
+  if (!['two-way', 'push'].includes(direction)) throw new Error(`${file}: bad RMPG_DIRECTION ${direction}`);
   return {
     user: v.RMPG_USER,
     host: v.RMPG_HOST,
@@ -287,39 +324,33 @@ function loadBox(): Box | undefined {
     dir: v.RMPG_DIR,
     session: v.RMPG_SESSION,
     forwards: v.RMPG_FORWARDS ? v.RMPG_FORWARDS.split(' ') : [],
+    machine: v.RMPG_MACHINE || legacyName(v.RMPG_HOST, v.RMPG_PORT),
+    follow,
+    direction,
+    outputsPerMachine: v.RMPG_OUTPUTS === 'machine',
+    envFile: file,
   };
 }
 
-// Machine-wide fallback: Mutagen knows every rm-pg session, whichever window or version created it.
-// Prefers the session whose folder overlaps this window's workspace.
-async function discover(): Promise<Box | undefined> {
-  const raw = (await run(mutagen(), ['sync', 'list', '--template', '{{json .}}'], true)).trim();
-  const sessions: any[] = (raw && JSON.parse(raw)) || [];
-  const locals: string[] = sessions
-    .filter(s => s.name?.startsWith('rmpg-') && s.alpha?.path && fs.existsSync(path.join(s.alpha.path, ENV_FILE)))
-    .map(s => s.alpha.path);
-  const ws = vscode.workspace.workspaceFolders?.map(f => f.uri.fsPath) ?? [];
-  const overlaps = (l: string) => ws.some(w => w === l || w.startsWith(l + path.sep) || l.startsWith(w + path.sep));
-  const local = locals.find(overlaps) ?? locals[0];
-  if (!local) return undefined;
-  await state.update('rmpg.local', local);
-  return loadBox();
-}
-
-function adopt() {
-  discover()
-    .then(box => box && startPolling(box))
-    .catch(e => out.appendLine(`looking for existing connection failed: ${errMsg(e)}`));
-}
-
-function requireBox(): Box {
-  const box = loadBox();
-  if (!box) throw new Error('not connected; run "rm-pg: Connect"');
-  return box;
+// The connections stored in a folder; unreadable files are reported, not skipped silently.
+function folderBoxes(local: string): { boxes: Box[]; errors: string[] } {
+  const boxes: Box[] = [];
+  const errors: string[] = [];
+  for (const f of envFiles(local)) {
+    try {
+      boxes.push(loadBox(local, f));
+    } catch (e) {
+      errors.push(errMsg(e));
+    }
+  }
+  return { boxes, errors };
 }
 
 // Shell-sourceable so cli/rmpg can read the same file.
-async function saveBox(b: Box) {
+function saveBox(b: Box) {
+  const d = path.join(b.local, RMPG_DIR);
+  fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(d, '.gitignore'), '*\n'); // keeps .rmpg/ out of the project's git
   const lines = [
     ['RMPG_USER', b.user],
     ['RMPG_HOST', b.host],
@@ -327,9 +358,78 @@ async function saveBox(b: Box) {
     ['RMPG_DIR', b.dir],
     ['RMPG_SESSION', b.session],
     ['RMPG_FORWARDS', b.forwards.join(' ')],
+    ['RMPG_MACHINE', b.machine],
+    ['RMPG_FOLLOW', b.follow],
+    ['RMPG_DIRECTION', b.direction],
+    ['RMPG_OUTPUTS', b.outputsPerMachine ? 'machine' : 'shared'],
   ].map(([k, v]) => `${k}=${q(v)}`);
-  fs.writeFileSync(path.join(b.local, ENV_FILE), lines.join('\n') + '\n');
-  await state.update('rmpg.local', b.local);
+  fs.writeFileSync(b.envFile, lines.join('\n') + '\n');
+}
+
+// ---- Git checkout that a "branch" connection follows (same rules as the fork's rmpg_gate.go)
+
+function gitDir(repo: string): string | undefined {
+  const dot = path.join(repo, '.git');
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(dot);
+  } catch {
+    return undefined;
+  }
+  if (st.isDirectory()) return dot;
+  const m = fs.readFileSync(dot, 'utf8').trim().match(/^gitdir: (.+)$/);
+  if (!m) throw new Error(`${dot}: not a gitdir file`);
+  return path.resolve(repo, m[1]);
+}
+const readHead = (g: string) => fs.readFileSync(path.join(g, 'HEAD'), 'utf8').trim();
+const headName = (h: string) => (h.startsWith('ref: refs/heads/') ? h.slice('ref: refs/heads/'.length) : `detached ${h.slice(0, 12)}`);
+interface Head { rel: string; head: string }
+const repoName = (local: string, rel: string) => (rel === '.' ? path.basename(local) : rel);
+const headsText = (local: string, hs: Head[]) => hs.map(h => `${repoName(local, h.rel)}@${headName(h.head)}`).join(', ');
+
+// The folder's repo and its initialized submodules (recursive); [] when the folder is not a git repo.
+async function currentHeads(local: string): Promise<Head[]> {
+  if (!gitDir(local)) return [];
+  const subs = (await run('git', ['-C', local, 'submodule', 'status', '--recursive'], true))
+    .split('\n')
+    .map(l => l.trim().split(/\s+/)[1])
+    .filter(Boolean);
+  return ['.', ...subs].flatMap(rel => {
+    const g = gitDir(path.join(local, rel));
+    return g ? [{ rel, head: readHead(g) }] : [];
+  });
+}
+
+const writeHeads = (b: Box, hs: Head[]) => fs.writeFileSync(headsPath(b), hs.map(h => `${h.rel}\t${h.head}`).join('\n') + '\n');
+
+function readHeads(b: Box): Head[] {
+  return fs.readFileSync(headsPath(b), 'utf8').trim().split('\n').map(l => {
+    const [rel, head] = l.split('\t');
+    return { rel, head };
+  });
+}
+
+// Why a "branch" connection is held back right now, or undefined when it may sync.
+function gateReason(b: Box): string | undefined {
+  if (b.follow !== 'branch') return undefined;
+  let want: Head[];
+  try {
+    want = readHeads(b);
+  } catch (e) {
+    return `${RMPG_DIR}/${b.machine}.heads unreadable (${errMsg(e)}); reconnect`;
+  }
+  const diffs: string[] = [];
+  for (const { rel, head } of want) {
+    const g = gitDir(path.join(b.local, rel));
+    if (!g) {
+      diffs.push(`${rel}: not a git repo`);
+      continue;
+    }
+    if (['index.lock', 'HEAD.lock'].some(l => fs.existsSync(path.join(g, l)))) return `git operation in progress in ${repoName(b.local, rel)}`;
+    const got = readHead(g);
+    if (got !== head) diffs.push(`${repoName(b.local, rel)} on ${headName(got)}, follows ${headName(head)}`);
+  }
+  return diffs.length ? diffs.join(' · ') : undefined;
 }
 
 // Root .gitignore only; Mutagen's ignore syntax is gitignore-like.
@@ -344,7 +444,7 @@ function gitignore(dir: string): string[] {
 }
 
 // rmpg.outputs: folders (relative to the synced folder) that sync remote -> this Mac only, each in its own
-// one-way-safe session; the main two-way session ignores them. In two-way-resolved this Mac wins conflicts, so
+// one-way-safe session; the main session ignores them. In two-way-resolved this Mac wins conflicts, so
 // a copy taken while the box was still writing (a half-written mp4) could overwrite the finished file there.
 function outputs(): string[] {
   return cfg().get<string[]>('outputs', []).map(o => o.trim().replace(/^\/+|\/+$/g, '')).filter(Boolean).map(o => {
@@ -354,6 +454,8 @@ function outputs(): string[] {
 }
 const outLabel = (box: Box) => `rmpg-out=${box.session}`;
 const outName = (box: Box, o: string) => `${box.session}-out-${o.replace(/[^A-Za-z0-9-]/g, '-')}`;
+// Where an output folder lands on this Mac.
+const outLocal = (box: Box, o: string) => (box.outputsPerMachine ? path.join(box.local, o, box.machine) : path.join(box.local, o));
 
 // The output sessions of ``box`` (mutagen sync list JSON), [] when there are none.
 async function outSessions(box: Box): Promise<any[]> {
@@ -418,6 +520,22 @@ function requireMachine(): Machine {
   throw new Error('pick a machine in the rm-pg Machines view');
 }
 
+async function pickConn(r?: Row): Promise<Conn> {
+  if (r?.session) {
+    const c = conns.find(c => c.box.session === r.session);
+    if (!c) throw new Error(`connection ${r.session} is gone`);
+    return c;
+  }
+  if (!conns.length) throw new Error('not connected; run "rm-pg: Connect"');
+  if (conns.length === 1) return conns[0];
+  const pick = await vscode.window.showQuickPick(
+    conns.map(c => ({ label: `@${c.box.machine}`, description: `${c.box.host}:${c.box.port} · ${c.text}`, detail: c.box.local, c })),
+    { title: 'rm-pg: which connection?', ignoreFocusOut: true },
+  );
+  if (!pick) throw new Cancelled();
+  return pick.c;
+}
+
 async function nameMachine(m: Machine) {
   const name = await vscode.window.showInputBox({
     prompt: `Name for ${machineKey(m)} (empty = unsave, it becomes a recent machine)`,
@@ -436,13 +554,13 @@ async function forgetMachine(m: Machine) {
 }
 
 // Saved and recent machines first; "New SSH command…" (or none stored yet) asks for one.
-async function pickSsh(prev: Box | undefined): Promise<string | undefined> {
+async function pickSsh(): Promise<string | undefined> {
   const ms = machines();
   type Item = vscode.QuickPickItem & { m?: Machine };
   const items: Item[] = [
     ...ms.map(m => ({
       label: `$(${m.name ? 'star-full' : 'history'}) ${m.name ?? machineKey(m)}`,
-      description: [m.name ? machineKey(m) : '', ago(m.last)].filter(Boolean).join(' · '),
+      description: [m.name ? machineKey(m) : '', connectedKeys.has(machineKey(m)) ? 'connected' : ago(m.last)].filter(Boolean).join(' · '),
       detail: sshCmd(m),
       m,
     })),
@@ -456,45 +574,114 @@ async function pickSsh(prev: Box | undefined): Promise<string | undefined> {
   return vscode.window.showInputBox({
     prompt: 'Paste the SSH command (e.g. from the Vast instance card)',
     placeHolder: 'ssh -p 41234 root@1.2.3.4 -L 8080:localhost:8080',
-    value: prev && sshCmd(prev),
     ignoreFocusOut: true,
   });
 }
 
+// Connection name: kept on reconnect, else the machine's saved name, else asked.
+async function pickName(ssh: Pick<Box, 'user' | 'host' | 'port'>, same: Box | undefined, others: Box[]): Promise<string | undefined> {
+  const taken = (n: string) => others.some(b => b.machine === n);
+  const check = (n: string) =>
+    !NAME_RE.test(n) ? 'letters, digits and "-", starting with a letter (max 40)'
+      : taken(n) ? `@${n} is already connected to this folder (another machine)` : undefined;
+  const saved = machines().find(m => machineKey(m) === machineKey(ssh))?.name?.trim().replace(/[^A-Za-z0-9-]+/g, '-');
+  for (const n of [same?.machine, saved]) if (n && !check(n)) return n;
+  return vscode.window.showInputBox({
+    title: 'rm-pg: name this machine',
+    prompt: `Used as rmpg @name and outputs/<name>/ (${machineKey(ssh)}); saved in the Machines view`,
+    value: saved ?? '',
+    validateInput: v => check(v.trim()),
+    ignoreFocusOut: true,
+  }).then(v => v?.trim());
+}
+
+// Asked on every Connect.
+async function pickSettings(dir: string, name: string, heads: Head[], outs: string[]) {
+  type P<T> = vscode.QuickPickItem & { v: T };
+  const ask = async <T>(title: string, items: P<T>[]): Promise<T> => {
+    const p = await vscode.window.showQuickPick(items, { title: `rm-pg @${name}: ${title}`, ignoreFocusOut: true });
+    if (!p) throw new Cancelled();
+    return p.v;
+  };
+  const follow = await ask<Follow>('which code does it get?', [
+    ...(heads.length
+      ? [{
+          label: 'Follow the current checkout', v: 'branch' as Follow,
+          description: headsText(dir, heads),
+          detail: 'Syncs only while this folder is on exactly these branches/commits; paused while you are on another.',
+        }]
+      : []),
+    { label: 'Any branch', v: 'any', detail: 'Always syncs whatever this folder holds (one machine per folder before).' },
+    { label: 'On demand', v: 'demand', detail: 'Paused; syncs only on rmpg sync/run/bg or Sync Now.' },
+  ]);
+  const direction = await ask<Direction>('sync direction', [
+    { label: 'Two-way', v: 'two-way', detail: 'Edits on either side sync; this Mac wins conflicts. Box-made files reach the Mac (and from there other two-way machines).' },
+    { label: 'Mac → box only', v: 'push', detail: 'Box-made files in the code folder stay on the box; results come back only through rmpg.outputs.' },
+  ]);
+  const outputsPerMachine = outs.length
+    ? await ask<boolean>('where do outputs land on this Mac?', [
+        { label: 'Per machine', v: true, description: outs.map(o => `${o}/${name}/`).join(', ') },
+        { label: 'Shared', v: false, description: outs.map(o => `${o}/`).join(', '), detail: 'Files from several machines with the same name collide.' },
+      ])
+    : true;
+  return { follow, direction, outputsPerMachine };
+}
+
+const settingsText = (b: Box) =>
+  [
+    b.follow === 'branch' ? 'follows checkout' : b.follow === 'any' ? 'any branch' : 'on demand',
+    b.direction === 'push' ? 'Mac → box' : 'two-way',
+  ].join(' · ');
+
 async function connect(machine?: Machine) {
-  const prev = loadBox();
   const picked = await vscode.window.showOpenDialog({
     canSelectFolders: true,
     canSelectFiles: false,
     canSelectMany: false,
     defaultUri: machine?.local
       ? vscode.Uri.file(machine.local)
-      : prev ? vscode.Uri.file(prev.local) : vscode.workspace.workspaceFolders?.[0]?.uri,
+      : conns[0] ? vscode.Uri.file(conns[0].box.local) : vscode.workspace.workspaceFolders?.[0]?.uri,
     openLabel: 'Sync this folder',
     title: 'rm-pg: folder to sync with the remote',
   });
   if (!picked?.length) return;
   const dir = picked[0].fsPath;
-  const input = machine ? sshCmd(machine) : await pickSsh(prev);
+  const input = machine ? sshCmd(machine) : await pickSsh();
   if (!input) return;
-  const name = path.basename(dir).replace(/[^A-Za-z0-9-]/g, '-');
+  const ssh = parseSsh(input);
+  const { boxes: existing, errors } = folderBoxes(dir);
+  if (errors.length) throw new Error(`unreadable connection files in ${dir}: ${errors.join('; ')}`);
+  // Connecting the same machine to the same folder again replaces that connection.
+  const same = existing.find(b => machineKey(b) === machineKey(ssh));
+  const others = existing.filter(b => b !== same);
+  const name = await pickName(ssh, same, others);
+  if (!name) return;
+  const heads = await currentHeads(dir);
+  const outs = outputs();
+  const settings = await pickSettings(dir, name, heads, outs);
+  const folder = path.basename(dir).replace(/[^A-Za-z0-9-]/g, '-');
   const box: Box = {
-    ...parseSsh(input),
+    ...ssh,
     local: dir,
-    dir: `${cfg().get<string>('remoteRoot', '/workspace')}/${name}`,
-    session: `rmpg-${name}`,
+    dir: `${cfg().get<string>('remoteRoot', '/workspace')}/${folder}`,
+    session: `rmpg-${folder}-${name}`,
+    machine: name,
+    ...settings,
+    envFile: envPath(dir, name),
   };
 
   // Last look before anything leaves this machine.
-  const outs = outputs();
   const ignores = [
     ...DEFAULT_IGNORES, ...gitignore(dir), ...cfg().get<string[]>('extraIgnores', []),
     ...outs.map(o => `/${o}`), // their own one-way sessions
   ];
   const sv = survey(dir, matcher(ignores));
   const detail = [
-    `${dir}\n→ ${box.host}:${box.dir}`,
-    outs.length ? `Outputs (box → this Mac only): ${outs.join(', ')}` : '',
+    `${dir}\n→ @${name} ${box.host}:${box.dir}`,
+    `${settingsText(box)}${box.follow === 'branch' ? `: ${headsText(dir, heads)}` : ''}`,
+    outs.length ? `Outputs (box → this Mac only): ${outs.map(o => path.relative(dir, outLocal(box, o)) + '/').join(', ')}` : '',
+    others.length ? `Also connected to this folder: ${others.map(b => `@${b.machine} (${settingsText(b)})`).join(', ')}` : '',
+    same ? `Replaces the existing connection to this machine (@${same.machine}).` : '',
     `≈ ${sv.files} files, ${size(sv.bytes)}`,
     sv.kept.length ? `Kept local (secret-looking): ${list(sv.kept)}` : '',
     sv.leaking.length
@@ -502,10 +689,10 @@ async function connect(machine?: Machine) {
       : '',
   ].filter(Boolean).join('\n\n');
   const ok = sv.leaking.length ? 'Upload anyway' : 'Sync';
-  if ((await vscode.window.showWarningMessage('rm-pg: start two-way sync?', { modal: true, detail }, ok)) !== ok) return;
+  if ((await vscode.window.showWarningMessage(`rm-pg: start sync with @${name}?`, { modal: true, detail }, ok)) !== ok) return;
 
   await vscode.window.withProgress(
-    { location: vscode.ProgressLocation.Notification, title: 'rm-pg' },
+    { location: vscode.ProgressLocation.Notification, title: `rm-pg @${name}` },
     async p => {
       p.report({ message: 'checking ssh…' });
       await run('ssh', [
@@ -514,29 +701,39 @@ async function connect(machine?: Machine) {
       ]);
 
       p.report({ message: 'creating sync session (first run installs the Mutagen agent on the remote)…' });
+      if (same) {
+        await run(mutagen(), ['sync', 'terminate', same.session])
+          .catch(e => out.appendLine(`old session ${same.session} already gone: ${errMsg(e)}`));
+        await terminateOutputs(same);
+        fs.rmSync(same.envFile, { force: true });
+        fs.rmSync(headsPath(same), { force: true });
+      }
       // Fails when no previous session exists, which is the normal case.
       await run(mutagen(), ['sync', 'terminate', box.session]).catch(() => undefined);
       await terminateOutputs(box);
-      // One sync per window: switching folders stops the old one (its files stay on both sides).
-      if (prev && prev.session !== box.session) {
-        await run(mutagen(), ['sync', 'terminate', prev.session])
-          .catch(e => out.appendLine(`old session ${prev.session} already gone: ${errMsg(e)}`));
-        await terminateOutputs(prev);
-        fs.rmSync(path.join(prev.local, ENV_FILE), { force: true });
-      }
+      saveBox(box);
+      // The gate reads the heads file from the first cycle on. Start with one that can never match: the first
+      // cycle must report it as waiting, which proves the running daemon has the fork's gate.
+      if (box.follow === 'branch') writeHeads(box, [{ rel: '.', head: 'ref: refs/heads/rmpg-gate-probe' }]);
       await run(mutagen(), [
         'sync', 'create',
         '--name', box.session,
-        '--mode', 'two-way-resolved', // local wins conflicts
+        ...(box.follow === 'branch' ? ['--label', `rmpg-gate=${box.machine}`] : []),
+        '--mode', box.direction === 'push' ? 'one-way-safe' : 'two-way-resolved',
         '--ignore-vcs',
         ...ignores.map(i => `--ignore=${i}`),
         dir,
         `${box.user}@${box.host}:${box.port}:${box.dir}`,
       ]);
+      if (box.follow === 'branch') {
+        p.report({ message: 'checking the branch gate…' });
+        await proveGate(box);
+        writeHeads(box, heads);
+      }
       // Outputs: alpha = the box, beta = this Mac. one-way-safe never sends anything to the box and never
       // deletes or overwrites a file changed on this Mac (that shows as a conflict instead).
       for (const o of outs) {
-        fs.mkdirSync(path.join(dir, o), { recursive: true });
+        fs.mkdirSync(outLocal(box, o), { recursive: true });
         await run(mutagen(), [
           'sync', 'create',
           '--name', outName(box, o),
@@ -545,27 +742,44 @@ async function connect(machine?: Machine) {
           '--ignore-vcs',
           '--ignore=.DS_Store',
           `${box.user}@${box.host}:${box.port}:${box.dir}/${o}`,
-          path.join(dir, o),
+          outLocal(box, o),
         ]);
       }
-      await saveBox(box);
       await remember(box);
       // The session exists from here on: show it even if the initial sync below fails.
-      startPolling(box);
+      tick();
 
       await flushWithProgress(p, box.session, 'initial sync');
       await flushOutputs(box);
+      if (box.follow === 'demand') await run(mutagen(), ['sync', 'pause', box.session]);
     },
   );
 
   openTerminal(box);
-  vscode.window.showInformationMessage(`rm-pg: ${dir} ⇄ ${box.host}:${box.dir}`);
+  vscode.window.showInformationMessage(`rm-pg: ${dir} ⇄ @${name} ${box.host}:${box.dir} (${settingsText(box)})`);
+}
+
+// A daemon without the fork's gate would ignore the rmpg-gate label and sync every branch: refuse that.
+async function proveGate(box: Box) {
+  const until = Date.now() + 20000;
+  while (Date.now() < until) {
+    if (String((await snapshot(box.session)).lastError ?? '').includes('rmpg-gate-probe')) return;
+    await new Promise(r => setTimeout(r, 500));
+  }
+  await run(mutagen(), ['sync', 'terminate', box.session]).catch(() => undefined);
+  fs.rmSync(box.envFile, { force: true });
+  fs.rmSync(headsPath(box), { force: true });
+  throw new Error(
+    'the running Mutagen daemon has no rmpg branch gate, so "Follow the current checkout" would sync every branch. ' +
+    `Rebuild the fork (cd ${path.join(extDir, 'third-party', 'mutagen')} && go run scripts/build.go), ` +
+    `restart its daemon (${mutagen()} daemon stop), then Connect again. Nothing was synced.`,
+  );
 }
 
 function openTerminal(box: Box) {
   vscode.window
     .createTerminal({
-      name: `rm-pg ${box.host}`,
+      name: `rm-pg @${box.machine}`,
       shellPath: 'ssh',
       shellArgs: [
         '-t', ...sshOpts(box), ...box.forwards.flatMap(f => ['-L', f]), dest(box),
@@ -575,8 +789,7 @@ function openTerminal(box: Box) {
     .show();
 }
 
-async function showStatus() {
-  const box = requireBox();
+async function showStatus(box: Box) {
   out.appendLine(await run(mutagen(), ['sync', 'list', '--long', box.session]));
   if ((await outSessions(box)).length) {
     out.appendLine(await run(mutagen(), ['sync', 'list', '--long', '--label-selector', outLabel(box)]));
@@ -584,13 +797,58 @@ async function showStatus() {
   out.show();
 }
 
-async function disconnect() {
-  const box = requireBox();
+// Code + outputs now; an on-demand connection is paused again afterwards.
+async function syncNow(box: Box) {
+  const gate = gateReason(box);
+  if (gate) throw new Error(`@${box.machine} is waiting (${gate}); switch back or use Follow Current Checkout`);
+  await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `rm-pg @${box.machine}` }, async p => {
+    if (box.follow === 'demand') await run(mutagen(), ['sync', 'resume', box.session]);
+    try {
+      await flushWithProgress(p, box.session, 'sync');
+      p.report({ message: 'sync: outputs…' });
+      await flushOutputs(box);
+    } finally {
+      if (box.follow === 'demand') await run(mutagen(), ['sync', 'pause', box.session]);
+    }
+  });
+  tick();
+}
+
+// Point a "branch" connection at what the folder has checked out now; its files then sync to the box.
+async function followCurrent(box: Box) {
+  if (box.follow !== 'branch') throw new Error(`@${box.machine} does not follow a checkout (${settingsText(box)})`);
+  const now = await currentHeads(box.local);
+  if (!now.length) throw new Error(`${box.local} is no longer a git repo`);
+  const go = await vscode.window.showWarningMessage(
+    `rm-pg: @${box.machine} follows ${headsText(box.local, now)} from now on?`,
+    { modal: true, detail: `Was: ${headsText(box.local, readHeads(box))}\nThis folder's current files then sync to ${box.host}:${box.dir}.` },
+    'Follow',
+  );
+  if (go !== 'Follow') return;
+  writeHeads(box, now);
+  tick();
+}
+
+async function disconnect(box: Box) {
+  const gate = gateReason(box);
+  let flushCode = true;
+  if (gate) {
+    const go = await vscode.window.showWarningMessage(
+      `rm-pg: @${box.machine} is waiting (${gate}). Disconnect without a final code sync?`,
+      { modal: true, detail: 'Box-side changes in the code folder since the last sync will NOT reach this Mac. Outputs are still synced.' },
+      'Disconnect',
+    );
+    if (go !== 'Disconnect') return;
+    flushCode = false;
+  }
   try {
     await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: 'rm-pg' },
+      { location: vscode.ProgressLocation.Notification, title: `rm-pg @${box.machine}` },
       async p => {
-        await flushWithProgress(p, box.session, 'final sync');
+        if (flushCode) {
+          if (box.follow === 'demand') await run(mutagen(), ['sync', 'resume', box.session]);
+          await flushWithProgress(p, box.session, 'final sync');
+        }
         p.report({ message: 'final sync: outputs…' });
         await flushOutputs(box);
       },
@@ -605,13 +863,10 @@ async function disconnect() {
   }
   await run(mutagen(), ['sync', 'terminate', box.session]);
   await terminateOutputs(box);
-  fs.rmSync(path.join(box.local, ENV_FILE), { force: true });
-  await state.update('rmpg.local', undefined);
-  stopPolling();
-  setConnected(undefined);
-  bar.hide();
-  setRows([]);
-  vscode.window.showInformationMessage('rm-pg: disconnected. Files on the box were left in place.');
+  fs.rmSync(box.envFile, { force: true });
+  fs.rmSync(headsPath(box), { force: true });
+  tick();
+  vscode.window.showInformationMessage(`rm-pg: @${box.machine} disconnected. Files on the box were left in place.`);
 }
 
 // One session from `mutagen sync list` JSON (field names: pkg/api/models/synchronization).
@@ -623,31 +878,35 @@ async function snapshot(session: string) {
 
 const size = (n = 0) => (n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : `${(n / 1e6).toFixed(1)} MB`);
 
-// Transfer speed from totalReceivedSize deltas over the last few seconds (sidebar polls every 2 s, flush every 0.5 s).
-// Counts reconstructed file bytes, so rsync-reused blocks count too; for new files it is ~wire speed (pre-compression).
+// Transfer speed from totalReceivedSize deltas over the last few seconds, per session (sidebar polls every 2 s,
+// flush every 0.5 s). Counts reconstructed file bytes, so rsync-reused blocks count too; for new files it is
+// ~wire speed (pre-compression).
 const RATE_WINDOW_MS = 4000;
-let rateSamples: { t: number; bytes: number; key: string }[] = [];
-function rate(key: string, bytes: number): number | undefined {
+const rateSamples = new Map<string, { t: number; bytes: number; verb: string }[]>();
+function rate(session: string, verb: string, bytes: number): number | undefined {
   const now = Date.now();
-  const last = rateSamples[rateSamples.length - 1];
+  let xs = rateSamples.get(session) ?? [];
+  const last = xs[xs.length - 1];
   // New staging pass (other direction or counter restarted): start over.
-  if (last && (last.key !== key || bytes < last.bytes || now - last.t > RATE_WINDOW_MS)) rateSamples = [];
-  rateSamples.push({ t: now, bytes, key });
-  while (rateSamples.length > 2 && now - rateSamples[0].t > RATE_WINDOW_MS) rateSamples.shift();
-  const first = rateSamples[0];
-  return now - first.t >= 400 ? ((bytes - first.bytes) * 1000) / (now - first.t) : undefined;
+  if (last && (last.verb !== verb || bytes < last.bytes || now - last.t > RATE_WINDOW_MS)) xs = [];
+  xs.push({ t: now, bytes, verb });
+  while (xs.length > 2 && now - xs[0].t > RATE_WINDOW_MS) xs.shift();
+  rateSamples.set(session, xs);
+  return now - xs[0].t >= 400 ? ((bytes - xs[0].bytes) * 1000) / (now - xs[0].t) : undefined;
 }
 const speed = (bps: number) => `${(bps / 1e6).toFixed(1)} MB/s (${((bps * 8) / 1e6).toFixed(0)} Mbps)`;
 
 // Phase + progress in words. Mutagen only knows byte sizes per file, so % is by file count.
 // staging-beta = files being received by the remote (upload); staging-alpha = by this Mac.
-function describe(s: any): { text: string; file?: string } {
+function describe(s: any): { text: string; file?: string; pct?: number } {
   const stage = (verb: string, p: any) => {
     if (!p?.expectedFiles) return { text: `${verb}…` };
-    const r = rate(`${s.identifier}/${verb}`, p.totalReceivedSize ?? 0);
+    const r = rate(String(s.identifier), verb, p.totalReceivedSize ?? 0);
+    const pct = Math.floor((100 * p.receivedFiles) / p.expectedFiles);
     return {
-      text: `${verb} ${p.receivedFiles}/${p.expectedFiles} files (${Math.floor((100 * p.receivedFiles) / p.expectedFiles)}%) · ${size(p.totalReceivedSize)}${r === undefined ? '' : ` · ${speed(r)}`}`,
+      text: `${verb} ${p.receivedFiles}/${p.expectedFiles} files (${pct}%) · ${size(p.totalReceivedSize)}${r === undefined ? '' : ` · ${speed(r)}`}`,
       file: p.path,
+      pct,
     };
   };
   switch (s.status) {
@@ -685,62 +944,147 @@ async function flushWithProgress(p: vscode.Progress<{ message?: string }>, sessi
   }
 }
 
-function startPolling(box: Box) {
+// ---- Polling: one `mutagen sync list` for every connection on this Mac (any window, the CLI, older versions).
+
+function startPolling() {
   stopPolling();
-  setConnected(machineKey(box));
-  const tick = async () => {
-    try {
-      const s = await snapshot(box.session);
-      const d = describe(s);
-      const conflicts = s.conflicts?.length ?? 0;
-      const outs = await outSessions(box);
-      const outBad = outs.some(o => o.lastError || o.conflicts?.length);
-      const bad = Boolean(s.lastError) || conflicts > 0 || outBad;
-      const icon = bad ? 'warning' : s.status === 'watching' ? 'check' : 'sync~spin';
-      bar.text = `$(${icon}) rm-pg: ${d.text}${conflicts ? ` · ${conflicts} conflicts` : ''}`;
-      bar.tooltip = s.lastError || [d.file, `${dest(box)}:${box.port} ⇄ ${box.dir}`].filter(Boolean).join('\n');
-      bar.backgroundColor = bad ? new vscode.ThemeColor('statusBarItem.errorBackground') : undefined;
-      const status: vscode.Command = { command: 'rmpg.status', title: 'Show Sync Status' };
-      setRows([
-        { label: d.text, icon, description: s.status, command: status },
-        ...(d.file ? [{ label: d.file, icon: 'file', description: 'transferring' }] : []),
-        ...outs.map(o => {
-          const od = describe(o);
-          od.text = od.text.replace(/^uploading/, 'downloading'); // beta is this Mac here, not the box
-          const err = o.lastError || (o.conflicts?.length ? `${o.conflicts.length} conflicts (this Mac's copy kept)` : '');
-          return {
-            label: `↓ ${String(o.name).replace(`${box.session}-out-`, '')}: ${err || od.text}`,
-            icon: err ? 'warning' : 'cloud-download',
-            description: 'box → Mac only',
-            command: status,
-          };
-        }),
-        ...placeRows(box),
-        ...(conflicts ? [{ label: `${conflicts} conflicts`, icon: 'warning', description: 'your Mac wins', command: status }] : []),
-        ...(s.lastError ? [{ label: s.lastError, icon: 'error', command: status }] : []),
-      ]);
-    } catch (e) {
-      bar.text = '$(error) rm-pg: sync down';
-      bar.tooltip = errMsg(e);
-      bar.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
-      setRows([{ label: 'sync down', icon: 'error', description: errMsg(e) }, ...placeRows(box)]);
-    }
-    bar.show();
-  };
   tick();
   timer = setInterval(tick, 2000);
-  startStats(box);
 }
 
 function stopPolling() {
   if (timer) clearInterval(timer);
   timer = undefined;
-  if (statsTimer) clearInterval(statsTimer);
-  statsTimer = undefined;
-  lastCpu = undefined;
+  for (const st of stats.values()) clearInterval(st.timer);
+  stats.clear();
 }
 
-// ---- Compute section: one ssh call per poll. Container numbers come from cgroups (v1 or v2):
+let ticking = false;
+async function tick() {
+  if (ticking) return;
+  ticking = true;
+  try {
+    const raw = (await run(mutagen(), ['sync', 'list', '--template', '{{json .}}'], true)).trim();
+    const all: any[] = (raw && JSON.parse(raw)) || [];
+    const next: Conn[] = [];
+    const probs: Row[] = [];
+    for (const s of all) {
+      if (!String(s.name ?? '').startsWith('rmpg-') || s.labels?.['rmpg-out']) continue;
+      const local: string = s.alpha?.path ?? '';
+      const { boxes, errors } = local ? folderBoxes(local) : { boxes: [], errors: ['session has no local alpha path'] };
+      const box = boxes.find(b => b.session === s.name);
+      if (!box) {
+        probs.push({
+          label: `${s.name}: no connection file`,
+          icon: 'warning',
+          description: local,
+          tooltip: [`No ${RMPG_DIR}/*.env in ${local} names this session.`, ...errors, `Remove it: mutagen sync terminate ${s.name}`].join('\n'),
+        });
+        continue;
+      }
+      next.push(connRows(box, s, all.filter(o => o.labels?.['rmpg-out'] === s.name)));
+    }
+    conns = next;
+    problems = probs;
+  } catch (e) {
+    conns = [];
+    problems = [{ label: 'sync status unavailable', icon: 'error', description: errMsg(e), tooltip: errMsg(e) }];
+  } finally {
+    ticking = false;
+  }
+  setConnected(conns.map(c => machineKey(c.box)));
+  syncStats();
+  updateBar();
+  render();
+}
+
+function connRows(box: Box, s: any, outs: any[]): Conn {
+  const d = describe(s);
+  let gate: string | undefined;
+  try {
+    gate = gateReason(box);
+  } catch (e) {
+    gate = `gate check failed: ${errMsg(e)}`;
+  }
+  const paused = Boolean(s.paused);
+  const conflicts = s.conflicts?.length ?? 0;
+  // The fork's gate reports through lastError ("waiting: …"); that shows as the waiting row instead.
+  const lastError = s.lastError && !/(^|: )waiting: /.test(s.lastError) ? String(s.lastError) : '';
+  const outBad = outs.some(o => o.lastError || o.conflicts?.length);
+  const bad = Boolean(lastError) || conflicts > 0 || outBad;
+  const icon = bad ? 'warning' : gate || paused ? 'debug-pause' : s.status === 'watching' ? 'check' : 'sync~spin';
+  const text = gate ? `waiting: ${gate}` : paused ? 'paused' : d.text;
+  const arg = { session: box.session };
+  const status: vscode.Command = { command: 'rmpg.status', title: 'Show Sync Status', arguments: [arg] };
+  let follows: Row[] = [];
+  if (box.follow === 'branch') {
+    try {
+      follows = [{ label: `follows ${headsText(box.local, readHeads(box))}`, icon: 'git-branch', description: 'syncs only on this checkout' }];
+    } catch {
+      // gateReason already reports the unreadable heads file
+    }
+  }
+  const rows: Row[] = [
+    gate
+      ? {
+          label: text, icon: 'debug-pause', description: 'click: follow the current checkout',
+          tooltip: `${gate}\nNothing syncs to @${box.machine} until this folder is back on what it follows.`,
+          command: { command: 'rmpg.follow', title: 'Follow Current Checkout', arguments: [arg] },
+        }
+      : paused
+        ? { label: box.follow === 'demand' ? 'paused: syncs on rmpg sync/run/bg or Sync Now' : 'paused', icon: 'debug-pause', command: status }
+        : { label: d.text, icon, description: s.status, command: status },
+    ...follows,
+    ...(d.file && !gate && !paused ? [{ label: d.file, icon: 'file', description: 'transferring' }] : []),
+    ...outs.map(o => {
+      const od = describe(o);
+      od.text = od.text.replace(/^uploading/, 'downloading'); // beta is this Mac here, not the box
+      const err = o.lastError || (o.conflicts?.length ? `${o.conflicts.length} conflicts (this Mac's copy kept)` : '');
+      return {
+        label: `↓ ${String(o.name).replace(`${box.session}-out-`, '')}: ${err || od.text}`,
+        icon: err ? 'warning' : 'cloud-download',
+        description: `box → ${path.relative(box.local, o.beta?.path ?? '') || 'Mac'}`,
+        command: status,
+      };
+    }),
+    ...placeRows(box),
+    ...(conflicts ? [{ label: `${conflicts} conflicts`, icon: 'warning', description: 'your Mac wins', command: status }] : []),
+    ...(lastError ? [{ label: lastError, icon: 'error', command: status }] : []),
+  ];
+  return {
+    box,
+    rows,
+    icon,
+    text,
+    bad,
+    short: bad ? '⚠' : gate ? 'waiting' : paused ? 'paused' : s.status === 'watching' ? '✓' : d.pct !== undefined ? `${d.pct}%` : '…',
+    header: {
+      label: `@${box.machine}`,
+      description: `${settingsText(box)} · ${text}`,
+      icon,
+      id: `rmpg.conn.${box.session}`,
+      session: box.session,
+      context: `conn.${box.follow}`,
+      tooltip: [`${dest(box)}:${box.port} ⇄ ${box.dir}`, box.local, settingsText(box), text].join('\n'),
+    },
+  };
+}
+
+function updateBar() {
+  if (!conns.length && !problems.length) {
+    bar.hide();
+    return;
+  }
+  const bad = problems.length > 0 || conns.some(c => c.bad);
+  bar.text = conns.length === 1 && !problems.length
+    ? `$(${conns[0].icon}) rm-pg @${conns[0].box.machine}: ${conns[0].text}`
+    : `$(${bad ? 'warning' : 'remote'}) rm-pg: ${[...conns.map(c => `@${c.box.machine} ${c.short}`), ...problems.map(p => p.label)].join(' · ')}`;
+  bar.tooltip = [...conns.map(c => `@${c.box.machine} ${dest(c.box)}:${c.box.port}: ${c.text}`), ...problems.map(p => `${p.label} ${p.description ?? ''}`)].join('\n');
+  bar.backgroundColor = bad ? new vscode.ThemeColor('statusBarItem.errorBackground') : undefined;
+  bar.show();
+}
+
+// ---- Compute section, per connection: one ssh call per poll. Container numbers come from cgroups (v1 or v2):
 // /proc/stat and /proc/meminfo on a Vast box describe the whole shared host, not this instance.
 const PROBE = [
   'echo T $(date +%s%N)',
@@ -752,8 +1096,25 @@ const PROBE = [
   "ps -eo pid=,etimes=,pcpu=,args= --sort=-pcpu | head -60 | sed 's/^/J /'",
 ].join('; ');
 
-let statsTimer: NodeJS.Timeout | undefined;
-let lastCpu: { t: number; ns: number } | undefined;
+interface Stats {
+  timer: NodeJS.Timeout;
+  lastCpu?: { t: number; ns: number };
+  row?: Row;
+}
+// Keyed by session + machine, so reconnecting a name to another host restarts its stats.
+const stats = new Map<string, Stats>();
+const statKey = (b: Box) => `${b.session}|${machineKey(b)}`;
+
+function syncStats() {
+  const live = new Set(conns.map(c => statKey(c.box)));
+  for (const [k, st] of stats) {
+    if (!live.has(k)) {
+      clearInterval(st.timer);
+      stats.delete(k);
+    }
+  }
+  for (const c of conns) if (!stats.has(statKey(c.box))) startStats(c.box);
+}
 
 const gb = (mib: number) => `${(mib / 1024).toFixed(1)}`;
 const num = (s: string | undefined) => (s === undefined || /N\/A|\[/.test(s) ? NaN : Number(s));
@@ -768,7 +1129,7 @@ function jobKind(args: string): { kind: string; icon: string } {
   return { kind: 'job', icon: 'gear' };
 }
 
-function computeRows(text: string): Row[] {
+function computeRows(text: string, st: Stats, session: string): Row[] {
   const lines = text.split('\n');
   const get = (k: string) => lines.filter(l => l.startsWith(`${k} `)).map(l => l.slice(k.length + 1).trim());
   const out: Row[] = [];
@@ -787,8 +1148,8 @@ function computeRows(text: string): Row[] {
   const ns = Number(get('C')[0]);
   const [q, p, n] = (get('Q')[0] ?? '').split(/\s+/);
   const cores = Number(q) > 0 && Number(p) > 0 ? Number(q) / Number(p) : Number(n);
-  const cpu = lastCpu && Number.isFinite(ns) && t > lastCpu.t ? ((ns - lastCpu.ns) / (t - lastCpu.t) / cores) * 100 : NaN;
-  if (Number.isFinite(ns) && Number.isFinite(t)) lastCpu = { t, ns };
+  const cpu = st.lastCpu && Number.isFinite(ns) && t > st.lastCpu.t ? ((ns - st.lastCpu.ns) / (t - st.lastCpu.t) / cores) * 100 : NaN;
+  if (Number.isFinite(ns) && Number.isFinite(t)) st.lastCpu = { t, ns };
   out.push({ label: `CPU ${fmtNum(cpu)}%`, description: `of ${fmtNum(cores, 1)} cores (container quota)`, icon: 'server-process' });
 
   const [usage, limit, inactive] = (get('M')[0] ?? '').split(/\s+/).map(Number);
@@ -831,34 +1192,35 @@ function computeRows(text: string): Row[] {
   for (const [pid, mib] of gpuMem) jobs.push({ label: `GPU process ${pid}`, description: `${gb(mib)} GB VRAM · not visible from this container's ps`, icon: 'question' });
   out.push(
     jobs.length
-      ? { label: `Jobs (${jobs.length})`, icon: 'pulse', id: 'rmpg.jobs', children: jobs }
+      ? { label: `Jobs (${jobs.length})`, icon: 'pulse', id: `rmpg.jobs.${session}`, children: jobs }
       : { label: 'No training or inference running', icon: 'circle-slash' },
   );
   return out;
 }
 
 function startStats(box: Box) {
-  if (statsTimer) clearInterval(statsTimer);
-  lastCpu = undefined;
-  // ControlMaster: one reused ssh connection; Vast's proxy takes seconds per new handshake.
+  const key = statKey(box);
+  const id = `rmpg.compute.${box.session}`;
+  // ControlMaster: one reused ssh connection per box; Vast's proxy takes seconds per new handshake.
   const ssh = [
     ...sshOpts(box), '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
     '-o', 'ControlMaster=auto', '-o', `ControlPath=${path.join(os.homedir(), '.ssh', 'rmpg-%C')}`, '-o', 'ControlPersist=120',
     dest(box), PROBE,
   ];
   let busy = false;
-  const tick = async () => {
+  const st: Stats = { timer: setInterval(() => poll(), 5000) };
+  stats.set(key, st);
+  const poll = async () => {
     if (busy || !view?.visible) return; // only while the sidebar is open; never overlap slow polls
     busy = true;
     try {
-      computeRow = { label: 'Compute', icon: 'dashboard', id: 'rmpg.compute', description: new Date().toLocaleTimeString(), children: computeRows(await run('ssh', ssh, true)) };
+      st.row = { label: 'Compute', icon: 'dashboard', id, description: new Date().toLocaleTimeString(), children: computeRows(await run('ssh', ssh, true), st, box.session) };
     } catch (e) {
-      computeRow = { label: 'Compute stats unavailable', icon: 'error', id: 'rmpg.compute', description: errMsg(e), tooltip: errMsg(e) };
+      st.row = { label: 'Compute stats unavailable', icon: 'error', id, description: errMsg(e), tooltip: errMsg(e) };
     } finally {
       busy = false;
     }
-    if (syncRows.length) render();
+    if (stats.get(key) === st) render();
   };
-  tick();
-  statsTimer = setInterval(tick, 5000);
+  poll();
 }
